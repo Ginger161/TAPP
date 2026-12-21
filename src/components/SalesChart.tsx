@@ -1,63 +1,50 @@
 'use client';
 
-import React from 'react';
 import { ResponsiveContainer, BarChart, CartesianGrid, XAxis, YAxis, Tooltip, Bar } from 'recharts';
-import { formatDateToDDMMYYYY } from '@/utils/dateFormatter';
+import { formatDate } from '@/lib/dates';
+import { litres } from '@/lib/format';
+import type { TrendPoint } from '@/lib/timeframe';
 
-export type SalesData = {
-  date: string;
-  volume: number;
-};
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-export default function SalesChart({ data }: { data: SalesData[] }) {
+function tickLabel(key: string) {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(key)) return formatDate(key).slice(0, 5);
+  if (/^\d{4}-\d{2}$/.test(key)) return `${MONTHS[Number(key.slice(5)) - 1]} ${key.slice(2, 4)}`;
+  return key;
+}
+
+function fullLabel(key: string) {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(key)) return formatDate(key);
+  if (/^\d{4}-\d{2}$/.test(key)) return `${MONTHS[Number(key.slice(5)) - 1]} ${key.slice(0, 4)}`;
+  return key;
+}
+
+/** Litres sold per day or month. The table below the chart gives screen readers the same data. */
+export default function SalesChart({ data, height = 240 }: { data: TrendPoint[]; height?: number }) {
+  const total = data.reduce((s, d) => s + d.volume, 0);
   return (
-    <div className="w-full h-64 outline-none focus:outline-none" style={{ WebkitTapHighlightColor: 'transparent' }}>
-      <ResponsiveContainer width="100%" height="100%" className="outline-none focus:outline-none">
-        <BarChart data={data} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
-          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5e7eb" />
-          <XAxis 
-            dataKey="date" 
-            tick={{ fontSize: 12, fill: '#6b7280' }} 
-            axisLine={false} 
-            tickLine={false}
-            minTickGap={20}
-            tickFormatter={(value: string) => {
-              if (value.match(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/)) {
-                // e.g. 2026-09-13 14:00 -> 14:00
-                const date = new Date(value.replace(' ', 'T'));
-                let hours = date.getHours();
-                const ampm = hours >= 12 ? 'PM' : 'AM';
-                hours = hours % 12;
-                hours = hours ? hours : 12;
-                return `${hours} ${ampm}`;
-              }
-              if (value.match(/^\d{4}-\d{2}-\d{2}$/)) {
-                return formatDateToDDMMYYYY(value).substring(0, 5); // DD/MM
-              }
-              if (value.match(/^\d{4}-\d{2}$/)) {
-                const parts = value.split('-');
-                return `${parts[1]}/${parts[0]}`; // MM/YYYY
-              }
-              return value;
-            }}
-          />
-          <YAxis 
-            tick={{ fontSize: 12, fill: '#6b7280' }} 
-            axisLine={false} 
-            tickLine={false} 
-            tickFormatter={(value: number) => {
-              const formatted = Intl.NumberFormat('en-US', { notation: 'compact', compactDisplay: 'short' }).format(value);
-              return `${formatted} L`;
-            }}
-          />
-          <Tooltip 
-            formatter={(value: any) => [`${Number(value || 0).toLocaleString()} L`, 'Volume']}
-            cursor={{ fill: '#f3f4f6' }}
-            contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }}
-          />
-          <Bar dataKey="volume" fill="#8B0000" radius={[4, 4, 0, 0]} />
-        </BarChart>
-      </ResponsiveContainer>
-    </div>
+    <figure className="m-0">
+      <div style={{ height }} aria-hidden>
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={data} margin={{ top: 8, right: 4, left: -8, bottom: 0 }}>
+            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e4e4e7" />
+            <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#6b6b73' }} axisLine={false} tickLine={false} minTickGap={16} tickFormatter={tickLabel} />
+            <YAxis width={48} tick={{ fontSize: 11, fill: '#6b6b73' }} axisLine={false} tickLine={false}
+              tickFormatter={(v: number) => Intl.NumberFormat('en-NG', { notation: 'compact' }).format(v)} />
+            <Tooltip
+              labelFormatter={(l) => fullLabel(String(l))}
+              formatter={(v) => [litres(Number(v)), 'Sold']}
+              cursor={{ fill: '#f4f4f5' }}
+              contentStyle={{ borderRadius: 12, border: '1px solid #e4e4e7', fontSize: 13 }}
+            />
+            <Bar dataKey="volume" fill="#8b0000" radius={[4, 4, 0, 0]} maxBarSize={40} />
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <figcaption className="sr-only">
+        Litres sold: {total.toLocaleString()} L in total.
+        <table><tbody>{data.map((d) => <tr key={d.date}><th>{fullLabel(d.date)}</th><td>{litres(d.volume)}</td></tr>)}</tbody></table>
+      </figcaption>
+    </figure>
   );
 }

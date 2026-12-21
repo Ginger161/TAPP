@@ -1,16 +1,11 @@
-import React, { Suspense } from 'react';
-import ViewerStationDashboardLoader from './ViewerStationDashboardLoader';
-import ViewerStationLoading from './loading';
+import { getStationDetail } from '@/lib/server/dashboards';
+import { StationDetail } from '@/components/StationDetail';
+import { isTimeframe } from '@/lib/timeframe';
 
-export const metadata = {
-  title: 'Station Dashboard - TAPP',
-};
+export const metadata = { title: 'Station' };
 
-export default async function ViewerStationPage({ params }: { params: Promise<{ stationId: string }> }) {
-  const resolvedParams = await params;
-  return (
-    <Suspense fallback={<ViewerStationLoading />}>
-      <ViewerStationDashboardLoader stationId={resolvedParams.stationId} />
-    </Suspense>
-  );
+export default async function Page({ params, searchParams }: { params: Promise<{ stationId: string }>; searchParams: Promise<{ tf?: string }> }) {
+  const [{ stationId }, { tf }] = await Promise.all([params, searchParams]);
+  const data = await getStationDetail(stationId, isTimeframe(tf) ? tf : '30D');
+  return <StationDetail data={data} basePath="/viewer" canCorrect={false} />;
 }

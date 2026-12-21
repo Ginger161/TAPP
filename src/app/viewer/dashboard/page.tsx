@@ -1,15 +1,9 @@
-import React, { Suspense } from 'react';
-import ViewerDashboardLoader from './ViewerDashboardLoader';
-import ViewerDashboardLoading from './loading';
+import { getOverview } from '@/lib/server/dashboards';
+import { StationsOverview } from '@/components/StationsOverview';
 
-export const metadata = {
-  title: 'Viewer Dashboard - TAPP',
-};
+export const metadata = { title: 'Stations' };
 
-export default function ViewerDashboardPage() {
-  return (
-    <Suspense fallback={<ViewerDashboardLoading />}>
-      <ViewerDashboardLoader />
-    </Suspense>
-  );
+export default async function Page() {
+  const data = await getOverview();
+  return <StationsOverview data={data} basePath="/viewer" />;
 }

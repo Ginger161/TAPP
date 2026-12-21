@@ -1,25 +1,11 @@
-import React from 'react';
-import ViewerHeader from '@/components/ViewerHeader';
-import { createClient } from '@/utils/supabase/server';
-import { redirect } from 'next/navigation';
+import { AppShell } from '@/components/shell/AppShell';
+import { requirePageRole } from '@/lib/server/auth';
 
-export default async function ViewerLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
-  const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
-
-  if (!user) {
-    redirect('/login');
-  }
+export default async function ViewerLayout({ children }: { children: React.ReactNode }) {
+  const session = await requirePageRole('viewer');
   return (
-    <div className="flex flex-col min-h-screen bg-gray-50">
-      <ViewerHeader />
-      <main className="flex-1 flex flex-col">
-        {children}
-      </main>
-    </div>
+    <AppShell role="viewer" canSupply={session.canSupply} userId={session.userId} email={session.email} title="Tycoon Oil and Gas" subtitle="Viewer (read only)">
+      {children}
+    </AppShell>
   );
 }

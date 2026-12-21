@@ -1,52 +1,37 @@
-import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import type { Metadata, Viewport } from 'next';
+import { Geist, Geist_Mono } from 'next/font/google';
 import { Toaster } from 'react-hot-toast';
 import NextTopLoader from 'nextjs-toploader';
-import "./globals.css";
+import './globals.css';
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
-});
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
+const geistSans = Geist({ variable: '--font-geist-sans', subsets: ['latin'] });
+const geistMono = Geist_Mono({ variable: '--font-geist-mono', subsets: ['latin'] });
 
 export const metadata: Metadata = {
-  title: "TAPP - Tycoon App",
-  description: "Tycoon Oil and Gas Operations System",
-  manifest: '/manifest.json',
-  appleWebApp: {
-    capable: true,
-    statusBarStyle: 'default',
-    title: 'TAPP',
-  },
-  formatDetection: {
-    telephone: false,
-  },
+  title: { default: 'TAPP', template: '%s · TAPP' },
+  description: 'Station stock, supplies and end-of-day reports for Tycoon Oil & Gas.',
+  applicationName: 'TAPP',
+  appleWebApp: { capable: true, statusBarStyle: 'default', title: 'TAPP' },
+  formatDetection: { telephone: false },
+  robots: { index: false, follow: false },
 };
 
-export const viewport = {
+// Zoom stays enabled (WCAG 1.4.4). Inputs are 16px so iOS does not auto-zoom on focus.
+export const viewport: Viewport = {
   width: 'device-width',
   initialScale: 1,
-  maximumScale: 1,
-  userScalable: false,
+  viewportFit: 'cover',
   interactiveWidget: 'resizes-content',
-  themeColor: '#1a202c',
+  themeColor: '#8b0000',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html
-      lang="en"
-      className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
-    >
-      <body className="min-h-full flex flex-col overflow-x-hidden">
-        <NextTopLoader color="#8B0000" showSpinner={false} />
+    <html lang="en-NG" className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}>
+      <body className="min-h-full">
+        <NextTopLoader color="#8b0000" showSpinner={false} height={3} />
         {children}
-        <Toaster position="top-center" toastOptions={{ duration: 3000 }} />
+        <Toaster position="top-center" toastOptions={{ duration: 4000, style: { borderRadius: 12, fontSize: 14 } }} />
       </body>
     </html>
   );
