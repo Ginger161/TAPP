@@ -1,100 +1,70 @@
 'use server';
 
+import { z } from 'zod';
 import { createClient } from '@/utils/supabase/server';
+import { requireRole } from '@/lib/server/auth';
+import { loadLedger } from '@/lib/server/data';
+import { costKey } from '@/lib/finance';
+import { startOfMonth, todayInLagos, addDays } from '@/lib/dates';
+import { toCsv } from '@/lib/csv';
 
-export type MultiYearSalesData = {
-  name: string; // Jan, Feb, Mar...
-  [year: string]: number | string; // e.g., '2026': 45000, '2025': 42000
-};
+export type MultiYearSalesData = { name: string } & Record<string, number | string | null>;
 
-export async function getMultiYearSalesData(stationId?: string, targetYears?: string[]): Promise<{ data: MultiYearSalesData[], years: string[], stationName?: string }> {
-  const supabase = await createClient();
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const stationIdSchema = z.string().min(1).max(64).optional();
+const yearsSchema = z.array(z.string().regex(/^\d{4}$/)).max(10).optional();
 
-  const currentYear = new Date().getFullYear();
-  let years = targetYears;
-  if (!years || years.length === 0) {
-    years = [currentYear.toString(), (currentYear - 1).toString(), (currentYear - 2).toString()];
+/** Litres sold per month, one series per year, for the year-on-year chart. */
+export async function getMultiYearSalesData(stationId?: string, targetYears?: string[]): Promise<{ data: MultiYearSalesData[]; years: string[]; stationName: string }> {
+  await requireRole('admin', 'viewer');
+  const sid = stationIdSchema.parse(stationId || undefined);
+  const today = todayInLagos();
+  const currentYear = today.slice(0, 4);
+  const years = yearsSchema.parse(targetYears)?.length ? targetYears! : [0, 1, 2].map((n) => String(Number(currentYear) - n));
+  const db = await createClient();
+
+  let query = db.from('sales_transactions').select('date, quantity_sold').gte('date', `${Math.min(...years.map(Number))}-01-01`);
+  if (sid) query = query.eq('station_id', sid);
+  const [{ data: sales }, station] = await Promise.all([
+    query,
+    sid ? db.from('stations').select('name').eq('id', sid).maybeSingle() : Promise.resolve({ data: null }),
+  ]);
+
+  const result: MultiYearSalesData[] = MONTHS.map((name) => ({ name, ...Object.fromEntries(years.map((y) => [y, 0])) }));
+  for (const sale of (sales ?? []) as { date: string; quantity_sold: number }[]) {
+    const y = sale.date.slice(0, 4);
+    const m = Number(sale.date.slice(5, 7)) - 1;
+    if (years.includes(y) && m >= 0 && m < 12) result[m][y] = (Number(result[m][y]) || 0) + (Number(sale.quantity_sold) || 0);
   }
-  
-  const minYear = Math.min(...years.map(Number));
-  const minDate = `${minYear}-01-01`;
+  // Future months of the current year are blank, not zero, so the line stops instead of crashing to 0.
+  const thisMonth = Number(today.slice(5, 7)) - 1;
+  if (years.includes(currentYear)) for (let m = thisMonth + 1; m < 12; m++) result[m][currentYear] = null;
 
-  let query = supabase
-    .from('sales_transactions')
-    .select('date, quantity_sold')
-    .gte('date', minDate);
-
-  let stationName = 'All Stations (Global)';
-
-  let salesData = null;
-  let error = null;
-
-  if (stationId) {
-    query = query.eq('station_id', stationId);
-    const [stationRes, salesRes] = await Promise.all([
-      supabase.from('stations').select('name').eq('id', stationId).single(),
-      query
-    ]);
-    if (stationRes.data) {
-      stationName = stationRes.data.name;
-    }
-    salesData = salesRes.data;
-    error = salesRes.error;
-  } else {
-    const res = await query;
-    salesData = res.data;
-    error = res.error;
-  }
-
-  if (error) {
-    console.error("Error fetching historical sales:", error);
-    return { data: [], years, stationName };
-  }
-
-  // Initialize data structure with all months
-  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  
-  // We need an array of 12 objects
-  const result: MultiYearSalesData[] = months.map(m => {
-    const obj: MultiYearSalesData = { name: m };
-    years.forEach(y => { obj[y] = 0; });
-    return obj;
-  });
-
-  // Aggregate
-  salesData?.forEach(sale => {
-    // date format: YYYY-MM-DD
-    const yyyy = sale.date.substring(0, 4);
-    const mm = parseInt(sale.date.substring(5, 7), 10); // 1-12
-    if (years.includes(yyyy) && mm >= 1 && mm <= 12) {
-      const monthIndex = mm - 1;
-      result[monthIndex][yyyy] = (result[monthIndex][yyyy] as number) + Number(sale.quantity_sold);
-    }
-  });
-
-  // Remove zero data for future months in current year to prevent lines dropping to 0
-  const currentMonth = new Date().getMonth();
-  result.forEach((monthData, index) => {
-    if (index > currentMonth && years.includes(currentYear.toString())) {
-      monthData[currentYear.toString()] = undefined as any; // Recharts ignores undefined for lines
-    }
-  });
-
-  return { data: result, years, stationName };
+  return { data: result, years, stationName: (station.data as { name?: string } | null)?.name ?? 'All stations' };
 }
 
 export async function getAvailableYears(): Promise<string[]> {
-  const supabase = await createClient();
-  const { data } = await supabase.from('sales_transactions').select('date');
-  if (!data) return [new Date().getFullYear().toString()];
-  
-  const years = new Set<string>();
-  data.forEach((row: any) => {
-    if (row.date) years.add(row.date.substring(0, 4));
-  });
-  
-  const sorted = Array.from(years).sort().reverse();
-  return sorted.length > 0 ? sorted : [new Date().getFullYear().toString()];
+  await requireRole('admin', 'viewer');
+  const db = await createClient();
+  const { data: first } = await db.from('sales_transactions').select('date').order('date', { ascending: true }).limit(1).maybeSingle();
+  const current = Number(todayInLagos().slice(0, 4));
+  const start = first?.date ? Number(String(first.date).slice(0, 4)) : current;
+  const years: string[] = [];
+  for (let y = current; y >= Math.max(start, current - 9); y--) years.push(String(y));
+  return years;
+}
+
+export type DateRange = '7d' | '30d' | 'MTD' | 'YTD' | 'All Time';
+const rangeSchema = z.enum(['7d', '30d', 'MTD', 'YTD', 'All Time']);
+
+function rangeStart(range: DateRange, today: string): string {
+  switch (range) {
+    case '7d': return addDays(today, -6);
+    case '30d': return addDays(today, -29);
+    case 'MTD': return startOfMonth(today);
+    case 'YTD': return `${today.slice(0, 4)}-01-01`;
+    default: return '2000-01-01';
+  }
 }
 
 export type FinancialMetrics = {
@@ -102,126 +72,89 @@ export type FinancialMetrics = {
   totalExpenses: number;
   cogs: number;
   netProfit: number;
-  productBreakdown: {
-    productId: string;
-    productName: string;
-    revenue: number;
-    cogs: number;
-  }[];
+  litresSold: number;
+  productBreakdown: { productId: string; productName: string; litres: number; revenue: number; cogs: number }[];
 };
 
-export type DateRange = '24h' | '7d' | '30d' | 'YTD' | 'All Time';
-
-function getMinDateForRange(range: DateRange): string {
-  if (range === 'All Time') return '2000-01-01';
-  const now = new Date();
-  if (range === '24h') {
-    now.setHours(now.getHours() - 24);
-    return now.toISOString(); // For exact 24h filtering if timestamp is stored, but since date is stored, it might need to just be 24h worth of days. We will use ISO for safety.
-  }
-  if (range === '7d') {
-    now.setDate(now.getDate() - 7);
-    return now.toISOString().split('T')[0];
-  }
-  if (range === '30d') {
-    now.setDate(now.getDate() - 30);
-    return now.toISOString().split('T')[0];
-  }
-  if (range === 'YTD') {
-    return `${now.getFullYear()}-01-01`;
-  }
-  return '2000-01-01';
-}
-
 export async function getFinancialMetrics(range: DateRange, stationId?: string): Promise<FinancialMetrics> {
-  const supabase = await createClient();
-  const minDate = getMinDateForRange(range);
+  await requireRole('admin', 'viewer');
+  const r = rangeSchema.parse(range);
+  const sid = stationIdSchema.parse(stationId || undefined);
+  const today = todayInLagos();
+  const start = rangeStart(r, today);
+  const db = await createClient();
 
-  // Build queries
-  let salesQuery = supabase.from('sales_transactions').select('total_amount, product_id, products(name)').gte('date', minDate);
-  let expenseQuery = supabase.from('expenses').select('amount').gte('date', minDate);
-  let supplyQuery = supabase.from('supply_transactions').select('cost_price, product_id, products(name)').eq('status', 'accepted').gte('date', minDate);
-
-  if (stationId) {
-    salesQuery = salesQuery.eq('station_id', stationId);
-    expenseQuery = expenseQuery.eq('station_id', stationId);
-    supplyQuery = supplyQuery.eq('station_id', stationId);
+  let sales = db.from('sales_transactions').select('station_id, product_id, quantity_sold, total_amount, products(name)').gte('date', start).lte('date', today);
+  let expenses = db.from('expenses').select('amount').eq('status', 'approved').gte('date', start).lte('date', today);
+  if (sid) {
+    sales = sales.eq('station_id', sid);
+    expenses = expenses.eq('station_id', sid);
   }
+  const [{ data: saleRows }, { data: expenseRows }, { avgCost }] = await Promise.all([sales, expenses, loadLedger(db, sid ? [sid] : undefined)]);
 
-  const [salesRes, expRes, supRes] = await Promise.all([salesQuery, expenseQuery, supplyQuery]);
-
+  const byProduct = new Map<string, { productName: string; litres: number; revenue: number; cogs: number }>();
   let grossRevenue = 0;
-  let totalExpenses = 0;
   let cogs = 0;
-  const productMap: Record<string, { name: string, revenue: number, cogs: number }> = {};
-
-  salesRes.data?.forEach((s: any) => {
-    grossRevenue += Number(s.total_amount);
-    const pid = s.product_id;
-    if (!productMap[pid]) productMap[pid] = { name: s.products?.name || 'Unknown', revenue: 0, cogs: 0 };
-    productMap[pid].revenue += Number(s.total_amount);
-  });
-
-  expRes.data?.forEach((e: any) => {
-    totalExpenses += Number(e.amount);
-  });
-
-  supRes.data?.forEach((s: any) => {
-    cogs += Number(s.cost_price);
-    const pid = s.product_id;
-    if (!productMap[pid]) productMap[pid] = { name: s.products?.name || 'Unknown', revenue: 0, cogs: 0 };
-    productMap[pid].cogs += Number(s.cost_price);
-  });
-
-  const netProfit = grossRevenue - cogs - totalExpenses;
-
-  const productBreakdown = Object.entries(productMap).map(([id, data]) => ({
-    productId: id,
-    productName: data.name,
-    revenue: data.revenue,
-    cogs: data.cogs
-  }));
+  let litresSold = 0;
+  for (const s of (saleRows ?? []) as unknown as { station_id: string; product_id: string; quantity_sold: number; total_amount: number; products: { name: string } | null }[]) {
+    const litres = Number(s.quantity_sold) || 0;
+    const revenue = Number(s.total_amount) || 0;
+    const cost = litres * (avgCost.get(costKey(s.station_id, s.product_id)) ?? 0);
+    grossRevenue += revenue;
+    cogs += cost;
+    litresSold += litres;
+    const p = byProduct.get(s.product_id) ?? { productName: s.products?.name ?? 'Unknown', litres: 0, revenue: 0, cogs: 0 };
+    p.litres += litres;
+    p.revenue += revenue;
+    p.cogs += cost;
+    byProduct.set(s.product_id, p);
+  }
+  const totalExpenses = ((expenseRows ?? []) as { amount: number }[]).reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
   return {
     grossRevenue,
     totalExpenses,
     cogs,
-    netProfit,
-    productBreakdown
+    netProfit: grossRevenue - cogs - totalExpenses,
+    litresSold,
+    productBreakdown: [...byProduct.entries()].map(([productId, p]) => ({ productId, ...p })),
   };
 }
 
-export async function exportFinancialReport(range: DateRange, stationId?: string) {
-  const supabase = await createClient();
-  const minDate = getMinDateForRange(range);
+/** CSV of sales, accepted supplies and expenses. Opens cleanly in Excel. */
+export async function exportFinancialReport(range: DateRange, stationId?: string): Promise<{ csv: string; filename: string }> {
+  await requireRole('admin', 'viewer');
+  const r = rangeSchema.parse(range);
+  const sid = stationIdSchema.parse(stationId || undefined);
+  const today = todayInLagos();
+  const start = rangeStart(r, today);
+  const db = await createClient();
 
-  // Fetch ledgers
-  let salesQuery = supabase.from('sales_transactions').select('date, selling_price, total_amount, quantity_sold, stations(name), products(name)').gte('date', minDate);
-  let expenseQuery = supabase.from('expenses').select('date, amount, expense_type, description, stations(name)').gte('date', minDate);
-  let supplyQuery = supabase.from('supply_transactions').select('date, cost_price, quantity, actual_volume_received, stations(name), products(name)').eq('status', 'accepted').gte('date', minDate);
-
-  if (stationId) {
-    salesQuery = salesQuery.eq('station_id', stationId);
-    expenseQuery = expenseQuery.eq('station_id', stationId);
-    supplyQuery = supplyQuery.eq('station_id', stationId);
+  let sales = db.from('sales_transactions').select('date, quantity_sold, selling_price, total_amount, stations(name), products(name)').gte('date', start).lte('date', today);
+  let supplies = db.from('supply_transactions').select('date, quantity, cost_price, supplier, stations(name), products(name)').eq('status', 'accepted').gte('date', start).lte('date', today);
+  let expenses = db.from('expenses').select('date, amount, expense_type, description, stations(name)').gte('date', start).lte('date', today);
+  if (sid) {
+    sales = sales.eq('station_id', sid);
+    supplies = supplies.eq('station_id', sid);
+    expenses = expenses.eq('station_id', sid);
   }
+  const [{ data: s }, { data: sup }, { data: e }] = await Promise.all([sales, supplies, expenses]);
 
-  const [salesRes, expRes, supRes] = await Promise.all([salesQuery, expenseQuery, supplyQuery]);
+  type Named = { name?: string } | null;
+  const rows: (string | number)[][] = [];
+  for (const x of (s ?? []) as unknown as { date: string; quantity_sold: number; selling_price: number; total_amount: number; stations: Named; products: Named }[]) {
+    rows.push([x.date, x.stations?.name ?? '', 'Sale', x.products?.name ?? '', Number(x.quantity_sold), Number(x.selling_price), Number(x.total_amount), '']);
+  }
+  for (const x of (sup ?? []) as unknown as { date: string; quantity: number; cost_price: number; supplier: string; stations: Named; products: Named }[]) {
+    const litres = Number(x.quantity);
+    const perLitre = Number(x.cost_price);
+    rows.push([x.date, x.stations?.name ?? '', 'Supply received', x.products?.name ?? '', litres, perLitre, -(litres * perLitre), x.supplier ?? '']);
+  }
+  for (const x of (e ?? []) as unknown as { date: string; amount: number; expense_type: string; description: string | null; stations: Named }[]) {
+    rows.push([x.date, x.stations?.name ?? '', 'Expense', x.expense_type, '', '', -Number(x.amount), x.description ?? '']);
+  }
+  rows.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
 
-  let csvContent = 'Date,Station,Type,Product/Category,Volume,Amount(NGN),Notes\n';
-
-  salesRes.data?.forEach((s: any) => {
-    csvContent += `"${s.date}","${s.stations?.name || ''}","Sale","${s.products?.name || ''}",${s.quantity_sold},${s.selling_price},${s.total_amount}\n`;
-  });
-
-  supRes.data?.forEach((s: any) => {
-    csvContent += `"${s.date}","${s.stations?.name || ''}","Supply (COGS)","${s.products?.name || ''}",${s.actual_volume_received || s.quantity},-${s.cost_price},""\n`;
-  });
-
-  expRes.data?.forEach((e: any) => {
-    const desc = e.description ? e.description.replace(/"/g, '""') : '';
-    csvContent += `"${e.date}","${e.stations?.name || ''}","Expense","${e.expense_type}","",-${e.amount},"${desc}"\n`;
-  });
-
-  return { csv: csvContent, filename: `financial_report_${range.replace(/\s+/g, '_').toLowerCase()}.csv` };
+  const csv = toCsv(['Date', 'Station', 'Type', 'Product / category', 'Litres', 'Price per litre (NGN)', 'Amount (NGN)', 'Notes'], rows);
+  return { csv, filename: `tapp-report-${r.replace(/\s+/g, '-').toLowerCase()}-${today}.csv` };
 }

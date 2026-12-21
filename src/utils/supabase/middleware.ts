@@ -1,89 +1,47 @@
-import { createServerClient } from '@supabase/ssr'
-import { NextResponse, type NextRequest } from 'next/server'
+import { createServerClient } from '@supabase/ssr';
+import { NextResponse, type NextRequest } from 'next/server';
 
+const PUBLIC_PATHS = ['/login'];
+
+/**
+ * Refreshes the Supabase session cookie on every request and sends signed-out
+ * visitors to /login. Role checks live in each area's layout (requirePageRole)
+ * and in every server action, so there is one source of truth for access.
+ */
 export async function updateSession(request: NextRequest) {
-  let supabaseResponse = NextResponse.next({
-    request,
-  })
+  let response = NextResponse.next({ request });
 
-  const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    {
-      cookies: {
-        getAll() {
-          return request.cookies.getAll()
-        },
-        setAll(cookiesToSet) {
-          cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value))
-          supabaseResponse = NextResponse.next({
-            request,
-          })
-          cookiesToSet.forEach(({ name, value, options }) =>
-            supabaseResponse.cookies.set(name, value, options)
-          )
-        },
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !key) {
+    // Misconfigured deploy: fail closed rather than serve pages without auth.
+    return new NextResponse('TAPP is not configured. Set the Supabase environment variables.', { status: 503 });
+  }
+
+  const supabase = createServerClient(url, key, {
+    cookies: {
+      getAll: () => request.cookies.getAll(),
+      setAll(cookiesToSet) {
+        cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value));
+        response = NextResponse.next({ request });
+        cookiesToSet.forEach(({ name, value, options }) => response.cookies.set(name, value, options));
       },
-    }
-  )
+    },
+  });
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
+  // Do not put code between createServerClient and getUser: it refreshes the session.
+  const { data: { user } } = await supabase.auth.getUser();
+  const { pathname } = request.nextUrl;
+  const isPublic = PUBLIC_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`));
 
-  const pathname = request.nextUrl.pathname
-
-  const redirectWithCookies = (targetPath: string) => {
-    const url = request.nextUrl.clone()
-    url.pathname = targetPath
-    const redirectResponse = NextResponse.redirect(url)
-    supabaseResponse.cookies.getAll().forEach((cookie) => {
-      redirectResponse.cookies.set(cookie.name, cookie.value, cookie)
-    })
-    return redirectResponse
+  if (!user && !isPublic) {
+    const target = request.nextUrl.clone();
+    target.pathname = '/login';
+    target.search = '';
+    const redirect = NextResponse.redirect(target);
+    response.cookies.getAll().forEach((c) => redirect.cookies.set(c));
+    return redirect;
   }
 
-  if (!user && !pathname.startsWith('/login')) {
-    return redirectWithCookies('/login')
-  }
-
-  if (user) {
-    const { data: userRecord, error } = await supabase
-      .from('users')
-      .select('role')
-      .eq('id', user.id)
-      .single()
-
-    if (error) {
-      console.error('Middleware fetch user role error:', error)
-    }
-
-    const role = userRecord?.role || 'unknown'
-    let targetDashboard = '/login'
-    if (role === 'manager') targetDashboard = '/manager/dashboard'
-    else if (role === 'admin') targetDashboard = '/admin/dashboard'
-    else if (role === 'viewer') targetDashboard = '/viewer/dashboard'
-
-    // Root / Generic Dispatcher
-    if (pathname === '/' || pathname === '/dashboard' || pathname.startsWith('/login')) {
-      if (role !== 'unknown') {
-        return redirectWithCookies(targetDashboard)
-      }
-    }
-
-    // Strict Route Protection
-    if (pathname.startsWith('/admin') && role !== 'admin') {
-      if (pathname !== targetDashboard) return redirectWithCookies(targetDashboard)
-    }
-
-    if (pathname.startsWith('/manager') && role !== 'manager') {
-      if (pathname !== targetDashboard) return redirectWithCookies(targetDashboard)
-    }
-
-    if (pathname.startsWith('/viewer') && role !== 'viewer') {
-      if (pathname !== targetDashboard) return redirectWithCookies(targetDashboard)
-    }
-  }
-
-  return supabaseResponse
+  return response;
 }

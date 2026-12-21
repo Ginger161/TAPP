@@ -1,15 +1,8 @@
-import React, { Suspense } from 'react';
-import AnalyticsLoader from './AnalyticsLoader';
-import AnalyticsLoading from './loading';
+import { AnalyticsView } from '@/components/AnalyticsView';
+import { loadAnalytics } from '@/lib/server/analytics-page';
 
-export const metadata = {
-  title: 'Analytics - TAPP',
-};
+export const metadata = { title: 'Analytics' };
 
-export default function AnalyticsPage({ searchParams }: { searchParams: { [key: string]: string | string[] | undefined } }) {
-  return (
-    <Suspense fallback={<AnalyticsLoading />}>
-      <AnalyticsLoader searchParams={searchParams} />
-    </Suspense>
-  );
+export default async function Page({ searchParams }: { searchParams: Promise<{ station?: string; range?: string; years?: string }> }) {
+  return <AnalyticsView data={await loadAnalytics(await searchParams)} />;
 }

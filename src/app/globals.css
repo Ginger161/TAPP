@@ -1,61 +1,130 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
+/*
+ * TAPP design tokens (architecture doc, Section 9).
+ * Brand red is chrome only (nav, primary buttons, active states).
+ * Alert red is reserved for urgency-Red and is never used for chrome.
+ * Status is never shown by colour alone: always an icon and a word too.
+ */
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-  
-  /* Tycoon Brand Colors */
-  --color-tycoon-red: #8B0000;
-  --color-tycoon-charcoal: #333333;
-  
-  /* Critical Alerts */
-  --color-alert-red: #ff4444;
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+
+  --color-tycoon-red: #8b0000;
+  --color-tycoon-red-hover: #6f0000;
+  --color-tycoon-red-soft: #fbeaea;
+  --color-tycoon-charcoal: #2b2b2b;
+
+  --color-ink: #1c1c1e;
+  --color-ink-soft: #4a4a50;
+  --color-ink-muted: #6b6b73;
+  --color-line: #e4e4e7;
+  --color-surface: #ffffff;
+  --color-canvas: #f4f4f5;
+
+  --color-alert-red: #d93a1f;
+  --color-alert-red-soft: #fdece8;
+  --color-status-yellow: #b7791f;
+  --color-status-yellow-soft: #fdf5e3;
+  --color-status-green: #1f7a45;
+  --color-status-green-soft: #e8f5ee;
+
+  /* Folded phones (Galaxy Z Fold cover ~ 280–344px) get their own small step. */
+  --breakpoint-xs: 22.5rem;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+/* Dual-screen / foldable spanning across a vertical hinge. */
+@custom-variant spanned (@media (horizontal-viewport-segments: 2));
+
+:root {
+  color-scheme: light;
+  --app-bottom-nav: 4.25rem;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
-  /* Disable tap highlight globally on non-interactive elements */
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
   -webkit-tap-highlight-color: transparent;
 }
 
-/* Re-enable for standard interactive elements if desired */
-a, button, input, select, textarea {
-  -webkit-tap-highlight-color: rgba(0, 0, 0, 0.1);
+/* Data figures read like a pump display: tabular, lining numerals. */
+/* Numbers line up in columns but keep the body font. */
+.figure {
+  font-variant-numeric: tabular-nums lining-nums;
 }
 
-/* Prevent iOS Safari auto-zoom on inputs and ensure fat-finger targets */
-@media screen and (max-width: 768px) {
-  input, select, textarea {
-    font-size: 16px !important;
+/* Inputs are 16px so iOS never zooms on focus. */
+input, select, textarea {
+  font-size: 16px;
+}
+
+/* Visible focus for keyboard users only. */
+:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--color-tycoon-red) 55%, white);
+  outline-offset: 2px;
+}
+
+/* Native dialogs are used as modals and, on phones, as bottom sheets. */
+dialog.sheet {
+  margin: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 1.25rem;
+  width: min(32rem, calc(100vw - 2rem));
+  max-height: min(90dvh, 48rem);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  box-shadow: 0 24px 64px -12px rgb(0 0 0 / 0.35);
+}
+dialog.sheet::backdrop {
+  background: rgb(20 20 24 / 0.5);
+  backdrop-filter: blur(2px);
+}
+@media (max-width: 639px) {
+  dialog.sheet {
+    margin: auto 0 0;
+    width: 100vw;
+    max-width: 100vw;
+    border-radius: 1.25rem 1.25rem 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
   }
 }
-
-input, select, textarea, button {
-  min-height: 44px;
+@media (prefers-reduced-motion: no-preference) {
+  dialog.sheet[open] { animation: sheet-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+}
+@keyframes sheet-in {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
-.overflow-x-auto th, .overflow-x-auto td {
-  white-space: nowrap;
+/* Two panes that never sit under a hinge on dual-screen foldables. */
+.split-panes {
+  display: grid;
+  gap: 1.5rem;
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (min-width: 1024px) {
+  .split-panes { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .split-panes.wide-left { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+}
+@media (horizontal-viewport-segments: 2) {
+  .split-panes, .split-panes.wide-left {
+    grid-template-columns: env(viewport-segment-width 0 0) env(viewport-segment-width 1 0);
+    column-gap: calc(env(viewport-segment-left 1 0) - env(viewport-segment-right 0 0));
+    /* Main has a 1.5rem gutter when spanned; break out of it so columns match the screens. */
+    margin-inline: -1.5rem;
+  }
+  .split-panes > * { padding-inline: 1.5rem; min-width: 0; }
 }
 
-/* Recharts Focus / Tap Highlight Resets */
-.recharts-wrapper, .recharts-surface {
-  outline: none !important;
-  -webkit-tap-highlight-color: transparent;
+.recharts-wrapper, .recharts-surface { outline: none !important; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }

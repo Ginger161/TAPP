@@ -1,394 +1,177 @@
-'use client'
+'use client';
 
-import { useState } from 'react'
-import { acceptSupply, rejectSupply, submitStockTransfer } from './actions'
-import { CheckCircle, XCircle, Clock, PackageCheck, ArrowRightLeft } from 'lucide-react'
-import toast from 'react-hot-toast'
-import { catchNetworkError } from '@/utils/network'
-import CustomDropdown from '@/components/CustomDropdown'
+import { useState } from 'react';
+import { useRouter } from 'next/navigation';
+import toast from 'react-hot-toast';
+import { ArrowRightLeft, CheckCircle2, Clock, PackageCheck, Truck, XCircle } from 'lucide-react';
+import { acceptSupply, rejectSupply, recordStockTransfer } from '@/app/actions/supplies';
+import type { PendingSupplyView } from '@/lib/types';
+import { Button, Card, EmptyState, Field, NumberInput, Segmented, Select, cx, inputClass } from '@/components/ui/primitives';
+import { ConfirmSheet, Sheet } from '@/components/ui/Sheet';
+import { LiveRefresh } from '@/components/LiveRefresh';
+import { formatDate } from '@/lib/dates';
+import { litres } from '@/lib/format';
 
-type SupplyTransaction = {
-  id: string
-  quantity: number
-  cost_price: number
-  supplier: string
-  date: string
-  status: string
-  products: { name: string } | null
-}
+export type ReceivedSupply = { id: string; litres: number; supplier: string; date: string; status: 'accepted' | 'rejected'; productName: string };
 
-export default function SupplyListClient({ 
-  pendingTransactions,
-  acceptedTransactions,
-  products
-}: { 
-  pendingTransactions: SupplyTransaction[]
-  acceptedTransactions: SupplyTransaction[]
-  products: { id: string, name: string }[]
+export default function SupplyListClient({ pending, history, products, preview = false }: {
+  pending: PendingSupplyView[]; history: ReceivedSupply[]; products: { id: string; name: string }[]; preview?: boolean;
 }) {
-  const [activeTab, setActiveTab] = useState<'pending' | 'received'>('pending')
-  const [isSubmitting, setIsSubmitting] = useState(false)
-  const [processingId, setProcessingId] = useState<string | null>(null)
-  
-  // Modal state
-  const [isAcceptModalOpen, setIsAcceptModalOpen] = useState(false)
-  const [selectedTx, setSelectedTx] = useState<SupplyTransaction | null>(null)
+  const router = useRouter();
+  const [tab, setTab] = useState<'pending' | 'history'>('pending');
+  const [accepting, setAccepting] = useState<PendingSupplyView | null>(null);
+  const [rejecting, setRejecting] = useState<PendingSupplyView | null>(null);
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [transferOpen, setTransferOpen] = useState(false);
 
-  // Transfer Out Modal State
-  const [isTransferModalOpen, setIsTransferModalOpen] = useState(false)
-  const [transferData, setTransferData] = useState({
-    productId: products.length > 0 ? products[0].id : '',
-    volume: '',
-    destination: '',
-    managerInCharge: '',
-    comment: ''
-  })
-
-  const handleOpenAcceptModal = (tx: SupplyTransaction) => {
-    setSelectedTx(tx)
-    setIsAcceptModalOpen(true)
+  async function decide(kind: 'accept' | 'reject', supply: PendingSupplyView) {
+    setBusy(true);
+    const res = kind === 'accept'
+      ? await acceptSupply({ supplyId: supply.id })
+      : await rejectSupply({ supplyId: supply.id, reason: reason.trim() || undefined });
+    setBusy(false);
+    setAccepting(null);
+    setRejecting(null);
+    setReason('');
+    if (!res.ok) { toast.error(res.error); return; }
+    toast.success(kind === 'accept' ? `${litres(supply.litres)} ${supply.productName} added to stock.` : 'Delivery rejected. The sender has been told.');
+    router.refresh();
   }
-
-  const handleConfirmAccept = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!selectedTx) return
-
-    setIsSubmitting(true)
-    setProcessingId(selectedTx.id)
-    
-    const result = await catchNetworkError(acceptSupply(selectedTx.id))
-    
-    setProcessingId(null)
-    setIsSubmitting(false)
-    setIsAcceptModalOpen(false)
-    setSelectedTx(null)
-
-    if (result && result.error) {
-      toast.error(result.error)
-    } else {
-      toast.success('Supply accepted successfully!')
-      if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-        navigator.serviceWorker.ready.then(reg => {
-          reg.showNotification('Supply Activated', {
-            body: `${selectedTx.quantity.toLocaleString()}L of ${selectedTx.products?.name} has been successfully logged into inventory.`,
-            icon: '/icon.png'
-          })
-        })
-      }
-    }
-  }
-
-  const handleReject = async (id: string) => {
-    setIsSubmitting(true)
-    setProcessingId(id)
-    const result = await catchNetworkError(rejectSupply(id))
-    setProcessingId(null)
-    setIsSubmitting(false)
-
-    if (result && result.error) {
-      toast.error(result.error)
-    } else {
-      toast.success('Supply rejected successfully.')
-    }
-  }
-
-  const handleTransferSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setIsSubmitting(true)
-
-    const volumeNum = parseFloat(transferData.volume)
-    if (isNaN(volumeNum) || volumeNum <= 0) {
-      toast.error('Please enter a valid volume greater than 0.')
-      setIsSubmitting(false)
-      return
-    }
-
-    const result = await catchNetworkError(submitStockTransfer(
-      transferData.productId,
-      volumeNum,
-      transferData.destination,
-      transferData.managerInCharge,
-      transferData.comment
-    ))
-
-    setIsSubmitting(false)
-
-    if (result && result.error) {
-      toast.error(result.error)
-    } else {
-      toast.success('Stock transfer logged successfully.')
-      setIsTransferModalOpen(false)
-      setTransferData({
-        productId: products.length > 0 ? products[0].id : '',
-        volume: '',
-        destination: '',
-        managerInCharge: '',
-        comment: ''
-      })
-    }
-  }
-
-  const transactions = activeTab === 'pending' ? pendingTransactions : acceptedTransactions
 
   return (
-    <>
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6">
-        <div className="flex space-x-1 border-b border-gray-200 dark:border-gray-800">
-          <button
-            onClick={() => setActiveTab('pending')}
-            className={`flex items-center gap-2 py-3 px-4 font-medium text-sm transition-colors border-b-2 ${
-              activeTab === 'pending' 
-                ? 'border-tycoon-red text-tycoon-charcoal' 
-                : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
-            }`}
-          >
-            <Clock className="w-4 h-4" />
-            Pending Deliveries ({pendingTransactions.length})
-          </button>
-          <button
-            onClick={() => setActiveTab('received')}
-            className={`flex items-center gap-2 py-3 px-4 font-medium text-sm transition-colors border-b-2 ${
-              activeTab === 'received' 
-                ? 'border-tycoon-red text-tycoon-charcoal' 
-                : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
-            }`}
-          >
-            <PackageCheck className="w-4 h-4" />
-            Received History
-          </button>
-        </div>
-        <button
-          onClick={() => setIsTransferModalOpen(true)}
-          className="flex items-center gap-2 px-4 py-2 bg-tycoon-red hover:bg-red-800 text-white rounded-lg font-medium transition-colors text-sm"
-        >
-          <ArrowRightLeft className="w-4 h-4" />
-          Transfer Out Stock
-        </button>
+    <div>
+      {!preview && <LiveRefresh channel="manager-supplies" tables={['supply_transactions']} />}
+
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <Segmented
+          label="Show"
+          value={tab}
+          onChange={setTab}
+          options={[{ value: 'pending', label: `Waiting (${pending.length})` }, { value: 'history', label: 'History' }]}
+        />
+        <Button variant="secondary" onClick={() => setTransferOpen(true)}>
+          <ArrowRightLeft size={16} aria-hidden /> Record a transfer out
+        </Button>
       </div>
 
-      {transactions.length === 0 ? (
-        <div className="bg-white dark:bg-gray-900 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-800 p-8 text-center">
-          <p className="text-gray-500 dark:text-gray-400">
-            {activeTab === 'pending' ? 'No pending supply deliveries found for your station.' : 'No received supplies history.'}
-          </p>
-        </div>
+      {tab === 'pending' ? (
+        pending.length === 0 ? (
+          <EmptyState icon={PackageCheck} title="No deliveries waiting">When admin sends fuel to your station it will appear here for you to accept.</EmptyState>
+        ) : (
+          <ul className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {pending.map((s) => (
+              <Card as="li" key={s.id} className="flex flex-col gap-4 p-4">
+                <div className="flex items-start gap-3">
+                  <span className="grid size-10 shrink-0 place-items-center rounded-full bg-status-yellow-soft text-status-yellow"><Clock size={20} aria-hidden /></span>
+                  <div className="min-w-0">
+                    <p className="figure text-2xl font-bold">{litres(s.litres)}</p>
+                    <p className="font-semibold">{s.productName}</p>
+                    <p className="text-sm text-ink-muted">From {s.supplier || 'supplier not given'} · sent {formatDate(s.date)}</p>
+                  </div>
+                </div>
+                <div className="mt-auto grid grid-cols-2 gap-2">
+                  <Button variant="danger" onClick={() => setRejecting(s)}><XCircle size={16} aria-hidden /> Reject</Button>
+                  <Button onClick={() => setAccepting(s)}><CheckCircle2 size={16} aria-hidden /> Accept</Button>
+                </div>
+              </Card>
+            ))}
+          </ul>
+        )
+      ) : history.length === 0 ? (
+        <EmptyState icon={Truck} title="No past deliveries yet" />
       ) : (
-        <div className="bg-white dark:bg-gray-900 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-800 overflow-hidden">
-          <div className="w-full overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b dark:border-gray-800 bg-gray-50 dark:bg-gray-800/50">
-                  <th className="py-4 px-6 font-medium text-gray-500 dark:text-slate-100">Date</th>
-                  <th className="py-4 px-6 font-medium text-gray-500 dark:text-slate-100">Product</th>
-                  <th className="py-4 px-6 font-medium text-gray-500 dark:text-slate-100">Volume</th>
-                  <th className="py-4 px-6 font-medium text-gray-500 dark:text-slate-100">Supplier</th>
-                  <th className="py-4 px-6 font-medium text-gray-500 dark:text-slate-100">Status</th>
-                  {activeTab === 'pending' && <th className="py-4 px-6 font-medium text-gray-500 dark:text-slate-100 text-right">Actions</th>}
-                </tr>
-              </thead>
-              <tbody className="divide-y dark:divide-gray-800">
-                {transactions.map((tx) => (
-                  <tr key={tx.id} className="hover:bg-gray-50 dark:hover:bg-gray-800/50 transition-colors">
-                    <td className="py-4 px-6 dark:text-slate-100">{tx.date}</td>
-                    <td className="py-4 px-6 font-medium dark:text-slate-100">{tx.products?.name}</td>
-                    <td className="py-4 px-6 dark:text-slate-100">{tx.quantity.toLocaleString()} L</td>
-                    <td className="py-4 px-6 text-gray-500 dark:text-slate-300">{tx.supplier}</td>
-                    <td className="py-4 px-6">
-                      {tx.status === 'pending' ? (
-                        <span className="bg-yellow-100 text-yellow-800 text-[10px] px-2 py-0.5 rounded-full font-semibold uppercase tracking-wider">Pending</span>
-                      ) : (
-                        <span className="bg-green-100 text-green-800 text-[10px] px-2 py-0.5 rounded-full font-semibold uppercase tracking-wider">Received</span>
-                      )}
-                    </td>
-                    {activeTab === 'pending' && (
-                      <td className="py-4 px-6">
-                        <div className="flex justify-end gap-2">
-                          <button
-                            onClick={() => handleOpenAcceptModal(tx)}
-                            disabled={isSubmitting}
-                            className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 text-emerald-600 hover:bg-emerald-100 dark:bg-emerald-500/10 dark:text-emerald-400 dark:hover:bg-emerald-500/20 rounded-lg font-medium transition-colors disabled:opacity-50"
-                          >
-                            <CheckCircle className="w-4 h-4" />
-                            {isSubmitting && processingId === tx.id ? '...' : 'Accept'}
-                          </button>
-                          <button
-                            onClick={() => handleReject(tx.id)}
-                            disabled={isSubmitting}
-                            className="flex items-center gap-1.5 px-3 py-1.5 bg-red-50 text-red-600 hover:bg-red-100 dark:bg-red-500/10 dark:text-red-400 dark:hover:bg-red-500/20 rounded-lg font-medium transition-colors disabled:opacity-50"
-                          >
-                            <XCircle className="w-4 h-4" />
-                            {isSubmitting && processingId === tx.id ? '...' : 'Reject'}
-                          </button>
-                        </div>
-                      </td>
-                    )}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <ul className="divide-y divide-line overflow-hidden rounded-2xl border border-line bg-surface">
+          {history.map((h) => (
+            <li key={h.id} className="flex items-center gap-3 p-4">
+              <span className={cx('grid size-9 shrink-0 place-items-center rounded-full', h.status === 'accepted' ? 'bg-status-green-soft text-status-green' : 'bg-alert-red-soft text-alert-red')}>
+                {h.status === 'accepted' ? <CheckCircle2 size={18} aria-hidden /> : <XCircle size={18} aria-hidden />}
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="font-semibold"><span className="figure">{litres(h.litres)}</span> {h.productName}</p>
+                <p className="truncate text-sm text-ink-muted">{h.supplier || 'Supplier not given'} · {formatDate(h.date)}</p>
+              </div>
+              <span className={cx('text-sm font-semibold capitalize', h.status === 'accepted' ? 'text-status-green' : 'text-alert-red')}>{h.status}</span>
+            </li>
+          ))}
+        </ul>
       )}
 
-      {isAcceptModalOpen && selectedTx && (
-        <div className="fixed inset-0 z-[3000] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-          <div className="bg-white dark:bg-gray-900 rounded-2xl shadow-xl border border-gray-200 dark:border-gray-800 w-full max-w-md overflow-hidden">
-            <div className="p-6 border-b border-gray-100 dark:border-gray-800 flex justify-between items-center bg-gray-50 dark:bg-gray-800/50">
-              <h3 className="font-semibold text-gray-900 dark:text-white flex items-center gap-2">
-                <CheckCircle className="w-5 h-5 text-emerald-500" />
-                Reconcile Delivery
-              </h3>
-              <button onClick={() => setIsAcceptModalOpen(false)} className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200">
-                <XCircle className="w-5 h-5" />
+      <ConfirmSheet
+        open={!!accepting}
+        onClose={() => setAccepting(null)}
+        onConfirm={() => accepting && decide('accept', accepting)}
+        title="Accept this delivery?"
+        confirmLabel="Yes, add to stock"
+        busy={busy}
+      >
+        {accepting && <>Confirm that <strong className="figure">{litres(accepting.litres)}</strong> of <strong>{accepting.productName}</strong> has been fully offloaded into your tank. Stock goes up as soon as you accept.</>}
+      </ConfirmSheet>
+
+      <Sheet open={!!rejecting} onClose={() => { setRejecting(null); setReason(''); }} title="Reject this delivery?">
+        {rejecting && (
+          <form onSubmit={(e) => { e.preventDefault(); decide('reject', rejecting); }} className="space-y-4">
+            <p className="text-sm text-ink-soft">
+              <strong className="figure">{litres(rejecting.litres)}</strong> of <strong>{rejecting.productName}</strong> will not be added to stock. The admin who sent it will be told.
+            </p>
+            <Field id="reject-reason" label="Reason (helps the admin)" hint="For example: short delivery, wrong product, contaminated.">
+              <textarea id="reject-reason" value={reason} maxLength={300} rows={3} onChange={(e) => setReason(e.target.value)} className={cx(inputClass, 'py-3')} />
+            </Field>
+            <div className="flex flex-col-reverse gap-2 xs:flex-row xs:justify-end">
+              <Button variant="secondary" onClick={() => { setRejecting(null); setReason(''); }}>Keep it pending</Button>
+              <button type="submit" disabled={busy} className="min-h-11 rounded-xl bg-alert-red px-4 text-sm font-semibold text-white disabled:opacity-50">
+                {busy ? 'Rejecting…' : 'Reject delivery'}
               </button>
             </div>
-            
-            <form onSubmit={handleConfirmAccept} className="p-6 space-y-4">
-              <div className="bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-400 p-4 rounded-xl text-sm mb-4">
-                You are about to accept <strong className="font-semibold">{selectedTx.quantity.toLocaleString()} L</strong> of {selectedTx.products?.name} into your station's stock.
-              </div>
+          </form>
+        )}
+      </Sheet>
 
-              <div className="flex justify-end gap-3 pt-4 border-t border-gray-100 dark:border-gray-800">
-                <button
-                  type="button"
-                  onClick={() => setIsAcceptModalOpen(false)}
-                  className="px-4 py-2 font-medium text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white transition-colors"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="px-6 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-xl transition-all disabled:opacity-50 flex items-center gap-2"
-                >
-                  {isSubmitting ? 'Confirming...' : 'Confirm Received'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      <TransferOutModal 
-        isOpen={isTransferModalOpen}
-        onClose={() => setIsTransferModalOpen(false)}
-        products={products}
-        transferData={transferData}
-        setTransferData={setTransferData}
-        onSubmit={handleTransferSubmit}
-        isSubmitting={isSubmitting}
-      />
-
-    </>
-  )
+      <TransferSheet open={transferOpen} onClose={() => setTransferOpen(false)} products={products} onDone={() => router.refresh()} />
+    </div>
+  );
 }
 
-function TransferOutModal({
-  isOpen,
-  onClose,
-  products,
-  transferData,
-  setTransferData,
-  onSubmit,
-  isSubmitting
-}: {
-  isOpen: boolean
-  onClose: () => void
-  products: { id: string, name: string }[]
-  transferData: any
-  setTransferData: (data: any) => void
-  onSubmit: (e: React.FormEvent) => void
-  isSubmitting: boolean
-}) {
-  if (!isOpen) return null
+function TransferSheet({ open, onClose, products, onDone }: { open: boolean; onClose: () => void; products: { id: string; name: string }[]; onDone: () => void }) {
+  const blank = { productId: products[0]?.id ?? '', litres: '', destination: '', managerInCharge: '', comment: '' };
+  const [form, setForm] = useState(blank);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const set = (k: keyof typeof blank) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => setForm({ ...form, [k]: e.target.value });
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    const res = await recordStockTransfer({ ...form, litres: Number(form.litres.replace(/,/g, '')) });
+    setBusy(false);
+    if (!res.ok) { setErrors(res.fieldErrors ?? {}); toast.error(res.error); return; }
+    toast.success('Transfer recorded.');
+    setForm(blank);
+    setErrors({});
+    onClose();
+    onDone();
+  }
 
   return (
-    <div className="fixed inset-0 z-[3000] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-      <div className="bg-white dark:bg-gray-900 rounded-2xl shadow-xl border border-gray-200 dark:border-gray-800 w-full max-w-md overflow-hidden">
-        <div className="p-6 border-b border-gray-100 dark:border-gray-800 flex justify-between items-center bg-gray-50 dark:bg-gray-800/50">
-          <h3 className="font-semibold text-gray-900 dark:text-white flex items-center gap-2">
-            <ArrowRightLeft className="w-5 h-5 text-tycoon-charcoal" />
-            Transfer Out Stock
-          </h3>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200">
-            <XCircle className="w-5 h-5" />
-          </button>
-        </div>
-        
-        <form onSubmit={onSubmit} className="p-6 space-y-4">
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Product</label>
-            <CustomDropdown
-              required
-              value={transferData.productId}
-              onChange={(val) => setTransferData({...transferData, productId: val})}
-              options={products.map(p => ({ value: p.id, label: p.name }))}
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Volume (Liters)</label>
-            <input
-              type="number" inputMode="decimal" pattern="[0-9]*"
-              required
-              min="0.1"
-              step="any"
-              value={transferData.volume}
-              onChange={(e) => setTransferData({...transferData, volume: e.target.value})}
-              className="w-full px-4 py-2 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-tycoon-red"
-              placeholder="e.g. 5000"
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Destination Station</label>
-            <input
-              type="text"
-              required
-              value={transferData.destination}
-              onChange={(e) => setTransferData({...transferData, destination: e.target.value})}
-              className="w-full px-4 py-2 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-tycoon-red"
-              placeholder="e.g. Main Branch"
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Manager in Charge</label>
-            <input
-              type="text"
-              required
-              value={transferData.managerInCharge}
-              onChange={(e) => setTransferData({...transferData, managerInCharge: e.target.value})}
-              className="w-full px-4 py-2 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-tycoon-red"
-              placeholder="Name of Manager"
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Comments (Optional)</label>
-            <input
-              type="text"
-              value={transferData.comment}
-              onChange={(e) => setTransferData({...transferData, comment: e.target.value})}
-              className="w-full px-4 py-2 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-tycoon-red"
-              placeholder="Any additional details"
-            />
-          </div>
-
-          <div className="flex justify-end gap-3 pt-4 border-t border-gray-100 dark:border-gray-800 mt-6">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 font-medium text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white transition-colors"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={isSubmitting}
-              className="px-6 py-2 bg-tycoon-red hover:bg-red-800 text-white font-medium rounded-xl transition-all disabled:opacity-50"
-            >
-              {isSubmitting ? 'Submitting...' : 'Log Transfer'}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  )
+    <Sheet open={open} onClose={onClose} title="Record a transfer out" description="Fuel moved from your station to another site.">
+      <form onSubmit={save} className="space-y-4">
+        <Field id="t-product" label="Product" error={errors.productId}>
+          <Select id="t-product" value={form.productId} onChange={set('productId')} options={products.map((p) => ({ value: p.id, label: p.name }))} />
+        </Field>
+        <Field id="t-litres" label="Litres moved" error={errors.litres}>
+          <NumberInput id="t-litres" suffix="L" value={form.litres} onChange={set('litres')} error={errors.litres} />
+        </Field>
+        <Field id="t-dest" label="Taken to" error={errors.destination}>
+          <input id="t-dest" className={inputClass} value={form.destination} onChange={set('destination')} maxLength={120} />
+        </Field>
+        <Field id="t-who" label="Received by" error={errors.managerInCharge}>
+          <input id="t-who" className={inputClass} value={form.managerInCharge} onChange={set('managerInCharge')} maxLength={120} />
+        </Field>
+        <Field id="t-note" label="Note" hint="Optional">
+          <textarea id="t-note" rows={2} className={cx(inputClass, 'py-3')} value={form.comment} onChange={set('comment')} maxLength={500} />
+        </Field>
+        <Button type="submit" full size="lg" disabled={busy}>{busy ? 'Saving…' : 'Save transfer'}</Button>
+      </form>
+    </Sheet>
+  );
 }

@@ -1,15 +1,9 @@
-import React, { Suspense } from 'react';
-import ManagerDashboardLoader from './ManagerDashboardLoader';
-import ManagerDashboardLoading from './loading';
+import { getManagerDashboard } from '@/lib/server/dashboards';
+import { ManagerHome } from './ManagerHome';
 
-export const metadata = {
-  title: 'Manager Dashboard - TAPP',
-};
+export const metadata = { title: 'Station dashboard' };
 
-export default function ManagerDashboardPage() {
-  return (
-    <Suspense fallback={<ManagerDashboardLoading />}>
-      <ManagerDashboardLoader />
-    </Suspense>
-  );
+export default async function ManagerDashboardPage() {
+  const data = await getManagerDashboard();
+  return <ManagerHome data={data} />;
 }

@@ -1,485 +1,391 @@
 'use client';
 
-import React, { useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { submitLegacyEOD } from './actions';
 import toast from 'react-hot-toast';
-import { Plus, Trash2, Calendar, FileText, Droplet, Wallet, TrendingUp } from 'lucide-react';
-import { catchNetworkError } from '@/utils/network';
-import DatePicker from 'react-datepicker';
-import 'react-datepicker/dist/react-datepicker.css';
-import { parseISOToDate } from '@/utils/dateFormatter';
+import { AlertTriangle, CloudOff, Droplet, Plus, Send, Trash2, Wallet, Fuel, Banknote } from 'lucide-react';
+import { submitEod } from '@/app/actions/eod';
+import {
+  EOD_BACKDATE_LIMIT_DAYS, draftTotals, emptyBatch, emptyDraft, litresFromMeters, validateDraft,
+  type EodDraft, type EodBatchDraft, type FieldErrors,
+} from '@/lib/eod';
+import { addDays, formatDate } from '@/lib/dates';
+import { litres as fmtLitres, naira } from '@/lib/format';
+import { Button, Card, Field, NumberInput, cx, inputClass } from '@/components/ui/primitives';
+import { ConfirmSheet } from '@/components/ui/Sheet';
 
-export type Product = {
-  id: string;
-  name: string;
-};
+type Product = { id: string; name: string };
 
-type Batch = {
-  startMeter: string;
-  closeMeter: string;
-  volume: string;
-  pricePerLiter: string;
-};
+const draftKey = (stationId: string) => `tapp:eod-draft:${stationId}`;
 
-type ProductState = {
-  productId: string;
-  batches: Batch[];
-  dipVolume: string;
-};
-
-type ExpenseState = {
-  type: string;
-  amount: string;
-  description: string;
-};
-
-const EXPENSE_CATEGORIES = [
-  'Solar Remittance',
-  'POS Charges',
-  'Fuel to Generator',
-  'Repairs and Maintenance',
-  'Transportation',
-  'Data Subscription',
-  'Others'
-];
-
-function getLocalWATDateString() {
-  const d = new Date();
-  const utc = d.getTime() + (d.getTimezoneOffset() * 60000);
-  const wat = new Date(utc + (3600000 * 1));
-  return wat.toISOString().split('T')[0];
+function newId() {
+  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) => (Number(c) ^ (Math.random() * 16) >> (Number(c) / 4)).toString(16));
 }
 
-export default function EODClient({ products }: { products: Product[] }) {
+/** True when nothing has been typed yet, so there is nothing worth saving or restoring. */
+function isBlank(d: EodDraft): boolean {
+  const filled = (v: string | undefined) => !!v && v.trim() !== '';
+  return !filled(d.pos) && !filled(d.cash)
+    && d.products.every((p) => !filled(p.dipVolume) && p.batches.every((b) => !filled(b.startMeter) && !filled(b.closeMeter) && !filled(b.litres) && !filled(b.pricePerLitre)))
+    && d.expenses.every((e) => !filled(e.amount) && !filled(e.description));
+}
+
+/** Keeps a saved draft in step with the current product list. */
+function reconcile(saved: EodDraft, products: Product[], fresh: EodDraft): EodDraft {
+  const byId = new Map(saved.products.map((p) => [p.productId, p]));
+  return {
+    ...fresh,
+    submissionId: saved.submissionId || fresh.submissionId,
+    date: saved.date || fresh.date,
+    pos: saved.pos ?? '',
+    cash: saved.cash ?? '',
+    products: products.map((p) => byId.get(p.id) ?? fresh.products.find((f) => f.productId === p.id)!),
+    expenses: fresh.expenses.map((e) => saved.expenses?.find((s) => s.type === e.type) ?? e),
+  };
+}
+
+export default function EODClient({ stationId, products, today, loggedDates }: {
+  stationId: string; products: Product[]; today: string; loggedDates: string[];
+}) {
   const router = useRouter();
-  
-  const [reportDate, setReportDate] = useState(getLocalWATDateString());
-  
-  const [productData, setProductData] = useState<Record<string, ProductState>>(
-    products.reduce((acc, p) => ({
-      ...acc,
-      [p.id]: {
-        productId: p.id,
-        batches: [{ startMeter: '', closeMeter: '', volume: '', pricePerLiter: '' }],
-        dipVolume: ''
-      }
-    }), {})
-  );
+  const fresh = useCallback(() => emptyDraft(products.map((p) => p.id), newId(), today), [products, today]);
+  const [draft, setDraft] = useState<EodDraft>(fresh);
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [restored, setRestored] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [confirmDuplicate, setConfirmDuplicate] = useState(false);
+  const [online, setOnline] = useState(true);
+  const formRef = useRef<HTMLFormElement>(null);
+  const hydrated = useRef(false);
 
-  const [expenses, setExpenses] = useState<ExpenseState[]>(
-    EXPENSE_CATEGORIES.map(cat => ({
-      type: cat,
-      amount: '',
-      description: ''
-    }))
-  );
-
-  const [posAmount, setPosAmount] = useState('');
-  const [cashAmount, setCashAmount] = useState('');
-
-  const [isSubmitting, setIsSubmitting] = useState(false);
-
-  const handleBatchChange = (productId: string, batchIndex: number, field: keyof Batch, value: string) => {
-    setProductData(prev => {
-      const prod = prev[productId];
-      const newBatches = [...prod.batches];
-      newBatches[batchIndex] = { ...newBatches[batchIndex], [field]: value };
-      return { ...prev, [productId]: { ...prod, batches: newBatches } };
-    });
-  };
-
-  const addBatch = (productId: string) => {
-    setProductData(prev => {
-      const prod = prev[productId];
-      return {
-        ...prev,
-        [productId]: {
-          ...prod,
-          batches: [...prod.batches, { startMeter: '', closeMeter: '', volume: '', pricePerLiter: '' }]
+  // Restore a saved draft once, after mount (localStorage is browser-only).
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(draftKey(stationId));
+      if (raw) {
+        const saved = JSON.parse(raw) as EodDraft;
+        if (!isBlank(saved)) {
+          // eslint-disable-next-line react-hooks/set-state-in-effect -- one-time hydration from storage
+          setDraft(reconcile(saved, products, fresh()));
+          setRestored(true);
         }
-      };
-    });
-  };
-
-  const removeBatch = (productId: string, batchIndex: number) => {
-    setProductData(prev => {
-      const prod = prev[productId];
-      const newBatches = prod.batches.filter((_, i) => i !== batchIndex);
-      return { ...prev, [productId]: { ...prod, batches: newBatches } };
-    });
-  };
-
-  const handleDipChange = (productId: string, value: string) => {
-    setProductData(prev => ({
-      ...prev,
-      [productId]: { ...prev[productId], dipVolume: value }
-    }));
-  };
-
-  const handleExpenseChange = (index: number, field: keyof ExpenseState, value: string) => {
-    setExpenses(prev => {
-      const newExp = [...prev];
-      newExp[index] = { ...newExp[index], [field]: value };
-      return newExp;
-    });
-  };
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setIsSubmitting(true);
-
-    for (const p of products) {
-      const pData = productData[p.id];
-      if (!pData.dipVolume || pData.dipVolume.trim() === '') {
-        toast.error(`Please enter the Closing Volume (Tank Dip) for ${p.name}.`);
-        setIsSubmitting(false);
-        return;
       }
-    }
+    } catch { /* corrupt draft: start fresh */ }
+    hydrated.current = true;
+    setOnline(navigator.onLine);
+    const up = () => setOnline(true);
+    const down = () => setOnline(false);
+    window.addEventListener('online', up);
+    window.addEventListener('offline', down);
+    return () => { window.removeEventListener('online', up); window.removeEventListener('offline', down); };
+  }, [stationId, products, fresh]);
 
-    const payloadProducts = products.map(p => {
-      const pData = productData[p.id];
-      const validBatches = pData.batches
-        .filter(b => b.volume && Number(b.volume) > 0 && b.pricePerLiter && Number(b.pricePerLiter) > 0)
-        .map(b => ({
-          startMeter: b.startMeter ? Number(b.startMeter) : undefined,
-          closeMeter: b.closeMeter ? Number(b.closeMeter) : undefined,
-          volume: Number(b.volume),
-          pricePerLiter: Number(b.pricePerLiter)
-        }));
+  // Save the draft on every change, so a dropped signal or a closed tab loses nothing.
+  useEffect(() => {
+    if (!hydrated.current) return;
+    try {
+      if (isBlank(draft)) localStorage.removeItem(draftKey(stationId));
+      else localStorage.setItem(draftKey(stationId), JSON.stringify(draft));
+    } catch { /* storage full or blocked */ }
+  }, [draft, stationId]);
 
-      return {
-        productId: p.id,
-        dipVolume: Number(pData.dipVolume) || 0,
-        batches: validBatches
-      };
+  const totals = useMemo(() => draftTotals(draft), [draft]);
+  const productName = useMemo(() => new Map(products.map((p) => [p.id, p.name])), [products]);
+  const isDuplicateDate = loggedDates.includes(draft.date);
+
+  const update = (fn: (d: EodDraft) => EodDraft) => setDraft((d) => fn(structuredClone(d)));
+  const clearError = (key: string) => setErrors((e) => (key in e ? Object.fromEntries(Object.entries(e).filter(([k]) => k !== key)) : e));
+
+  function setBatch(pi: number, bi: number, field: keyof EodBatchDraft, value: string) {
+    update((d) => {
+      const batch = d.products[pi].batches[bi];
+      const prevAuto = litresFromMeters(batch);
+      batch[field] = value;
+      // Fill litres from the meters while the litres box is empty or still holds the previous auto value.
+      if (field === 'startMeter' || field === 'closeMeter') {
+        const auto = litresFromMeters(batch);
+        if (auto !== null && (batch.litres.trim() === '' || (prevAuto !== null && Number(batch.litres.replace(/,/g, '')) === prevAuto))) {
+          batch.litres = String(auto);
+        }
+      }
+      return d;
     });
+    clearError(`products.${pi}.batches.${bi}.${field}`);
+  }
 
-    const payloadExpenses = expenses.map(exp => ({
-      type: exp.type,
-      amount: Number(exp.amount) || 0,
-      description: exp.description
-    }));
+  function focusFirstError(errs: FieldErrors) {
+    const first = Object.keys(errs)[0];
+    if (!first) return;
+    const el = formRef.current?.querySelector<HTMLElement>(`[data-field="${first}"]`)
+      ?? formRef.current?.querySelector<HTMLElement>(`[data-field^="${first.split('.').slice(0, 2).join('.')}"]`);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el?.focus({ preventScroll: true });
+  }
 
-    const othersExpense = payloadExpenses.find(e => e.type === 'Others');
-    if (othersExpense && othersExpense.amount > 0 && !othersExpense.description.trim()) {
-      toast.error('Please provide a comment for the "Others" expense.');
-      setIsSubmitting(false);
+  async function submit(force = false) {
+    const result = validateDraft(draft, today);
+    if (!result.ok) {
+      setErrors(result.errors);
+      toast.error('Some entries need fixing. They are marked in red.');
+      focusFirstError(result.errors);
       return;
     }
-
-    // No longer throwing error for completely empty payload because Tank Dips are mandatory, 
-    // so payloadProducts will always exist and have dipVolumes.
-
-    const payload = {
-      date: reportDate,
-      products: payloadProducts,
-      expenses: payloadExpenses,
-      pos: Number(posAmount) || 0,
-      cash: Number(cashAmount) || 0
-    };
-
-    const result = await catchNetworkError(submitLegacyEOD(payload));
-    setIsSubmitting(false);
-
-    if (result && !result.error) {
-      toast.success('EOD Log submitted successfully!');
-      
-      // Reset form state
-      setProductData(
-        products.reduce((acc, p) => ({
-          ...acc,
-          [p.id]: {
-            productId: p.id,
-            batches: [{ startMeter: '', closeMeter: '', volume: '', pricePerLiter: '' }],
-            dipVolume: ''
-          }
-        }), {})
-      );
-      setExpenses(
-        EXPENSE_CATEGORIES.map(cat => ({
-          type: cat,
-          amount: '',
-          description: ''
-        }))
-      );
-      setPosAmount('');
-      setCashAmount('');
-      setReportDate(getLocalWATDateString());
-
-      router.push('/manager/dashboard');
-    } else if (result && result.error) {
-      toast.error(result.error);
+    if (isDuplicateDate && !force) {
+      setConfirmDuplicate(true);
+      return;
     }
-  };
+    setConfirmDuplicate(false);
+    if (!navigator.onLine) {
+      toast.error('No signal. Your log is saved on this phone. Submit again when you are back online.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await submitEod(result.payload);
+      if (!res.ok) {
+        if (res.fieldErrors) { setErrors(res.fieldErrors); focusFirstError(res.fieldErrors); }
+        toast.error(res.error);
+        return;
+      }
+      localStorage.removeItem(draftKey(stationId));
+      toast.success(res.data.duplicate
+        ? 'Saved. This is a second log for that date, so the admin will review both.'
+        : `End-of-Day log for ${formatDate(draft.date)} submitted.`);
+      router.push('/manager/dashboard');
+      router.refresh();
+    } catch {
+      toast.error('No connection to TAPP. Your log is saved on this phone. Try again in a moment.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
-  // Compute running totals for UI
-  const totalSales = products.reduce((acc, p) => {
-    const pData = productData[p.id];
-    const pTotal = pData.batches.reduce((bAcc, b) => {
-      const vol = Number(b.volume) || 0;
-      const price = Number(b.pricePerLiter) || 0;
-      return bAcc + (vol * price);
-    }, 0);
-    return acc + pTotal;
-  }, 0);
+  function discardDraft() {
+    localStorage.removeItem(draftKey(stationId));
+    setDraft(fresh());
+    setErrors({});
+    setRestored(false);
+  }
 
-  const totalExpenses = expenses.reduce((acc, exp) => acc + (Number(exp.amount) || 0), 0);
+  const err = (k: string) => errors[k];
 
   return (
-    <form onSubmit={handleSubmit} className="max-w-3xl mx-auto space-y-8 pb-16">
-      
-      {/* Date Picker */}
-      <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <div className="p-3 bg-gray-50 text-tycoon-charcoal rounded-xl">
-            <Calendar size={24} />
+    <form
+      ref={formRef}
+      noValidate
+      onSubmit={(e) => { e.preventDefault(); submit(); }}
+      className="split-panes wide-left items-start"
+    >
+      <div className="space-y-5">
+        {!online && (
+          <div role="status" className="flex items-start gap-2 rounded-2xl border border-status-yellow/30 bg-status-yellow-soft p-3 text-sm text-ink">
+            <CloudOff size={18} className="mt-0.5 shrink-0 text-status-yellow" aria-hidden />
+            You are offline. Keep filling in the form: it is saved on this phone and you can submit when the signal is back.
           </div>
-          <div>
-            <h2 className="font-bold text-gray-800 text-lg">Report Date</h2>
-            <p className="text-xs text-gray-500">Select the date for this EOD report</p>
+        )}
+        {restored && (
+          <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-line bg-surface p-3 text-sm">
+            <span>Your unfinished log was restored.</span>
+            <button type="button" onClick={discardDraft} className="min-h-9 rounded-lg px-2 font-semibold text-tycoon-red hover:bg-tycoon-red-soft">Start over</button>
           </div>
-        </div>
-        <DatePicker
-          selected={parseISOToDate(reportDate)}
-          onChange={(date: Date | null) => {
-            if (date) {
-              const year = date.getFullYear();
-              const month = String(date.getMonth() + 1).padStart(2, '0');
-              const day = String(date.getDate()).padStart(2, '0');
-              setReportDate(`${year}-${month}-${day}`);
-            }
-          }}
-          dateFormat="dd/MM/yyyy"
-          className="px-4 py-3 border border-gray-300 rounded-xl font-bold text-gray-800 focus:outline-none focus:ring-2 focus:ring-tycoon-red w-full text-center"
-          maxDate={new Date()}
-          required
-        />
-      </div>
+        )}
 
-      {/* Sales & Tank Dips per Product */}
-      <div className="space-y-8">
-        {products.map(product => {
-          const pData = productData[product.id];
+        <Card className="p-4 sm:p-5">
+          <Field id="eod-date" label="Report date" error={err('date')}
+            hint={`Today or up to ${EOD_BACKDATE_LIMIT_DAYS} days back.`}>
+            <input
+              id="eod-date"
+              data-field="date"
+              type="date"
+              required
+              value={draft.date}
+              min={addDays(today, -EOD_BACKDATE_LIMIT_DAYS)}
+              max={today}
+              aria-invalid={err('date') ? true : undefined}
+              onChange={(e) => { const v = e.target.value; update((d) => ({ ...d, date: v })); clearError('date'); }}
+              className={cx(inputClass, 'figure xs:max-w-xs')}
+            />
+          </Field>
+          {isDuplicateDate && (
+            <p className="mt-3 flex items-start gap-2 text-sm text-status-yellow">
+              <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden />
+              A log for {formatDate(draft.date)} was already sent. You can still send this one; the admin will review both.
+            </p>
+          )}
+        </Card>
+
+        {draft.products.map((prod, pi) => {
+          const name = productName.get(prod.productId) ?? 'Product';
           return (
-            <div key={product.id} className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden">
-              <div className="bg-gray-50 p-4 border-b border-gray-200 flex items-center gap-3">
-                <TrendingUp className="text-emerald-600" size={24} />
-                <h3 className="font-bold text-lg text-tycoon-charcoal">{product.name}</h3>
+            <Card key={prod.productId} className="overflow-hidden">
+              <div className="flex items-center gap-2 border-b border-line bg-canvas/60 px-4 py-3 sm:px-5">
+                <Fuel size={18} className="text-tycoon-red" aria-hidden />
+                <h2 className="font-bold">{name}</h2>
               </div>
-              
-              <div className="p-4 sm:p-6 space-y-6">
-                <div>
-                  <h4 className="text-sm font-bold text-gray-700 uppercase tracking-wider mb-4 border-b pb-2">Sales Transactions</h4>
-                  
-                  <div className="space-y-4">
-                    {pData.batches.map((batch, idx) => (
-                      <div key={idx} className="relative p-4 rounded-xl border border-gray-100 bg-gray-50/50">
-                        {pData.batches.length > 1 && (
-                          <button 
-                            type="button" 
-                            onClick={() => removeBatch(product.id, idx)}
-                            className="absolute -top-3 -right-3 bg-white p-1.5 rounded-full border border-gray-200 text-red-500 hover:bg-red-50 transition-colors shadow-sm"
-                          >
-                            <Trash2 size={16} />
-                          </button>
-                        )}
-                        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                          <div>
-                            <label className="block text-xs font-semibold text-gray-500 uppercase mb-1">Start Meter (Opt)</label>
-                            <input 
-                              type="number" inputMode="decimal" pattern="[0-9]*"
-                              step="0.01"
-                              value={batch.startMeter}
-                              onChange={(e) => handleBatchChange(product.id, idx, 'startMeter', e.target.value)}
-                              className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-tycoon-red"
-                              placeholder="0.00"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-xs font-semibold text-gray-500 uppercase mb-1">Close Meter (Opt)</label>
-                            <input 
-                              type="number" inputMode="decimal" pattern="[0-9]*"
-                              step="0.01"
-                              value={batch.closeMeter}
-                              onChange={(e) => handleBatchChange(product.id, idx, 'closeMeter', e.target.value)}
-                              className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-tycoon-red"
-                              placeholder="0.00"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-xs font-semibold text-gray-500 uppercase mb-1">Volume (L) *</label>
-                            <input 
-                              type="number" inputMode="decimal" pattern="[0-9]*"
-                              step="0.01"
-                              value={batch.volume}
-                              onChange={(e) => handleBatchChange(product.id, idx, 'volume', e.target.value)}
-                              className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm font-bold focus:outline-none focus:ring-1 focus:ring-tycoon-red"
-                              placeholder="Liters"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-xs font-semibold text-gray-500 uppercase mb-1">Selling Price (₦/L) *</label>
-                            <input 
-                              type="number" inputMode="decimal" pattern="[0-9]*"
-                              step="0.01"
-                              value={batch.pricePerLiter}
-                              onChange={(e) => handleBatchChange(product.id, idx, 'pricePerLiter', e.target.value)}
-                              className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm font-bold focus:outline-none focus:ring-1 focus:ring-tycoon-red"
-                              placeholder="e.g., 1450"
-                            />
-                          </div>
+              <div className="space-y-4 p-4 sm:p-5">
+                <fieldset className="space-y-3">
+                  <legend className="mb-2 text-sm font-bold text-ink">Sales</legend>
+                  {prod.batches.map((b, bi) => {
+                    const base = `products.${pi}.batches.${bi}`;
+                    const fromMeters = litresFromMeters(b);
+                    const lineTotal = Number(b.litres.replace(/,/g, '')) * Number(b.pricePerLitre.replace(/[,₦]/g, ''));
+                    return (
+                      <div key={bi} className="rounded-xl border border-line p-3">
+                        <div className="mb-2 flex items-center justify-between">
+                          <span className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+                            {prod.batches.length > 1 ? `Price band ${bi + 1}` : 'Sales at one price'}
+                          </span>
+                          {prod.batches.length > 1 && (
+                            <button type="button" aria-label={`Remove price band ${bi + 1} for ${name}`}
+                              onClick={() => update((d) => { d.products[pi].batches.splice(bi, 1); return d; })}
+                              className="grid size-10 place-items-center rounded-full text-ink-muted hover:bg-alert-red-soft hover:text-alert-red">
+                              <Trash2 size={16} aria-hidden />
+                            </button>
+                          )}
                         </div>
-                        {batch.volume && batch.pricePerLiter && !isNaN(Number(batch.volume)) && !isNaN(Number(batch.pricePerLiter)) && (
-                          <div className="mt-3 flex justify-end text-sm font-bold text-tycoon-charcoal bg-gray-50/50 p-2 rounded-lg border border-gray-200">
-                            Total: ₦{(Number(batch.volume) * Number(batch.pricePerLiter)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                          </div>
+                        <div className="grid grid-cols-1 gap-3 xs:grid-cols-2 xl:grid-cols-4">
+                          <Field id={`${base}.startMeter`} label="Start meter" hint="Optional">
+                            <NumberInput id={`${base}.startMeter`} data-field={`${base}.startMeter`} value={b.startMeter} onChange={(e) => setBatch(pi, bi, 'startMeter', e.target.value)} placeholder="0" />
+                          </Field>
+                          <Field id={`${base}.closeMeter`} label="Close meter" hint="Optional" error={err(`${base}.closeMeter`)}>
+                            <NumberInput id={`${base}.closeMeter`} data-field={`${base}.closeMeter`} error={err(`${base}.closeMeter`)} value={b.closeMeter} onChange={(e) => setBatch(pi, bi, 'closeMeter', e.target.value)} placeholder="0" />
+                          </Field>
+                          <Field id={`${base}.litres`} label="Litres sold" error={err(`${base}.litres`)}
+                            hint={fromMeters !== null && Number(b.litres.replace(/,/g, '')) !== fromMeters ? `Meters say ${fmtLitres(fromMeters)}` : undefined}>
+                            <NumberInput id={`${base}.litres`} data-field={`${base}.litres`} error={err(`${base}.litres`)} suffix="L" value={b.litres} onChange={(e) => setBatch(pi, bi, 'litres', e.target.value)} placeholder="0" />
+                          </Field>
+                          <Field id={`${base}.pricePerLitre`} label="Price per litre" error={err(`${base}.pricePerLitre`)}>
+                            <NumberInput id={`${base}.pricePerLitre`} data-field={`${base}.pricePerLitre`} error={err(`${base}.pricePerLitre`)} prefix="₦" value={b.pricePerLitre} onChange={(e) => setBatch(pi, bi, 'pricePerLitre', e.target.value)} placeholder="0" />
+                          </Field>
+                        </div>
+                        {Number.isFinite(lineTotal) && lineTotal > 0 && (
+                          <p className="figure mt-2 text-right text-sm font-semibold text-ink-soft">= {naira(lineTotal)}</p>
                         )}
                       </div>
-                    ))}
-                  </div>
+                    );
+                  })}
+                  <Button variant="ghost" size="sm" onClick={() => update((d) => { d.products[pi].batches.push(emptyBatch()); return d; })}>
+                    <Plus size={16} aria-hidden /> Add another price band
+                  </Button>
+                </fieldset>
 
-                  <button 
-                    type="button" 
-                    onClick={() => addBatch(product.id)}
-                    className="mt-4 flex items-center gap-2 text-sm font-bold text-tycoon-charcoal hover:text-gray-800 transition-colors bg-gray-50 px-4 py-2 rounded-lg"
-                  >
-                    <Plus size={16} /> Add Another Batch
-                  </button>
-                </div>
-
-                <div>
-                  <h4 className="text-sm font-bold text-gray-700 uppercase tracking-wider mb-4 border-b pb-2 flex items-center gap-2">
-                    <Droplet className="text-tycoon-red" size={16} />
-                    Physical Tank Dip
-                  </h4>
-                  <div className="max-w-xs">
-                    <label className="block text-xs font-semibold text-gray-500 uppercase mb-1">CLOSING VOLUME (L)</label>
-                    <input 
-                      type="number" inputMode="decimal" pattern="[0-9]*"
-                      step="0.01"
-                      value={pData.dipVolume}
-                      onChange={(e) => handleDipChange(product.id, e.target.value)}
-                      className="w-full px-4 py-3 border border-gray-300 rounded-xl font-bold text-gray-800 focus:outline-none focus:ring-2 focus:ring-tycoon-red bg-gray-50"
-                      placeholder="Total liters in tank"
-                      required
-                    />
-                  </div>
+                <div className="border-t border-line pt-4">
+                  <Field id={`products.${pi}.dipVolume`} label={<span className="inline-flex items-center gap-1.5"><Droplet size={15} className="text-tycoon-red" aria-hidden />Closing tank dip</span>}
+                    error={err(`products.${pi}.dipVolume`)} hint="Litres in the tank at close. Required (enter 0 if empty).">
+                    <NumberInput id={`products.${pi}.dipVolume`} data-field={`products.${pi}.dipVolume`} error={err(`products.${pi}.dipVolume`)} suffix="L"
+                      value={prod.dipVolume} placeholder="Litres in tank"
+                      onChange={(e) => { const v = e.target.value; update((d) => { d.products[pi].dipVolume = v; return d; }); clearError(`products.${pi}.dipVolume`); }} />
+                  </Field>
                 </div>
               </div>
-            </div>
+            </Card>
           );
         })}
-      </div>
 
-      {/* Daily Expenses */}
-      <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden">
-        <div className="bg-red-50 p-4 border-b border-red-100 flex items-center gap-3">
-          <Wallet className="text-red-600" size={24} />
-          <h3 className="font-bold text-lg text-tycoon-charcoal">Daily Expenses</h3>
-        </div>
-        <div className="p-4 sm:p-6 space-y-4">
-          {expenses.map((exp, idx) => (
-            <div key={idx} className="grid grid-cols-1 md:grid-cols-12 gap-4 p-4 rounded-xl border border-gray-100 bg-gray-50 items-center">
-              <div className="md:col-span-4">
-                <span className="font-bold text-gray-700 block">{exp.type}</span>
-              </div>
-              <div className="md:col-span-3">
-                <div className="relative">
-                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500 font-bold">₦</span>
-                  <input 
-                    type="number" inputMode="decimal" pattern="[0-9]*"
-                    step="0.01"
-                    value={exp.amount}
-                    onChange={(e) => handleExpenseChange(idx, 'amount', e.target.value)}
-                    className="w-full pl-8 pr-3 py-2 border border-gray-300 rounded-lg text-sm font-bold focus:outline-none focus:ring-1 focus:ring-tycoon-red"
-                    placeholder="Amount"
-                  />
+        <Card className="overflow-hidden">
+          <div className="flex items-center gap-2 border-b border-line bg-canvas/60 px-4 py-3 sm:px-5">
+            <Wallet size={18} className="text-tycoon-red" aria-hidden />
+            <h2 className="font-bold">Expenses</h2>
+          </div>
+          <ul className="divide-y divide-line">
+            {draft.expenses.map((exp, ei) => (
+              <li key={exp.type} className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-[minmax(0,1fr)_10rem] sm:px-5 xl:grid-cols-[11rem_10rem_minmax(0,1fr)] xl:items-start">
+                <label htmlFor={`expenses.${ei}.amount`} className="pt-3 text-sm font-semibold text-ink">{exp.type}</label>
+                <div>
+                  <NumberInput id={`expenses.${ei}.amount`} data-field={`expenses.${ei}.amount`} prefix="₦" value={exp.amount} placeholder="0" aria-label={`${exp.type} amount`}
+                    error={err(`expenses.${ei}.amount`)}
+                    onChange={(e) => { const v = e.target.value; update((d) => { d.expenses[ei].amount = v; return d; }); clearError(`expenses.${ei}.amount`); }} />
                 </div>
-              </div>
-              <div className="md:col-span-5">
-                <input 
-                  type="text"
-                  value={exp.description}
-                  onChange={(e) => handleExpenseChange(idx, 'description', e.target.value)}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-tycoon-red"
-                  placeholder="Comments (Optional)"
-                />
-              </div>
-            </div>
-          ))}
-        </div>
+                <div className="sm:col-span-2 xl:col-span-1">
+                  <input
+                    id={`expenses.${ei}.description`}
+                    data-field={`expenses.${ei}.description`}
+                    type="text"
+                    value={exp.description}
+                    maxLength={500}
+                    aria-label={`${exp.type} note`}
+                    aria-invalid={err(`expenses.${ei}.description`) ? true : undefined}
+                    placeholder={exp.type === 'Others' ? 'What was it for? (required)' : 'Note (optional)'}
+                    onChange={(e) => { const v = e.target.value; update((d) => { d.expenses[ei].description = v; return d; }); clearError(`expenses.${ei}.description`); }}
+                    className={inputClass}
+                  />
+                  {err(`expenses.${ei}.description`) && <p role="alert" className="mt-1.5 text-sm font-medium text-alert-red">{err(`expenses.${ei}.description`)}</p>}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Card>
+
+        <Card className="overflow-hidden">
+          <div className="flex items-center gap-2 border-b border-line bg-canvas/60 px-4 py-3 sm:px-5">
+            <Banknote size={18} className="text-tycoon-red" aria-hidden />
+            <h2 className="font-bold">Remittance</h2>
+          </div>
+          <div className="grid grid-cols-1 gap-4 p-4 xs:grid-cols-2 sm:p-5">
+            <Field id="pos" label="POS to account" error={err('pos')}>
+              <NumberInput id="pos" data-field="pos" prefix="₦" value={draft.pos} placeholder="0" error={err('pos')} onChange={(e) => { const v = e.target.value; update((d) => ({ ...d, pos: v })); clearError('pos'); }} />
+            </Field>
+            <Field id="cash" label="Cash to bank" error={err('cash')}>
+              <NumberInput id="cash" data-field="cash" prefix="₦" value={draft.cash} placeholder="0" error={err('cash')} onChange={(e) => { const v = e.target.value; update((d) => ({ ...d, cash: v })); clearError('cash'); }} />
+            </Field>
+          </div>
+        </Card>
       </div>
 
-      {/* Daily Remittance & Summary */}
-      <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden">
-        <div className="bg-gray-50 p-4 border-b border-gray-200 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <Wallet className="text-tycoon-charcoal" size={24} />
-            <h3 className="font-bold text-lg text-tycoon-charcoal">Daily Remittance</h3>
+      {/* Summary: sticky beside the form on wide screens, pinned above the tab bar on phones. */}
+      <aside aria-label="Totals" className="lg:sticky lg:top-8 spanned:sticky spanned:top-20">
+        <Card className="hidden p-5 lg:block spanned:block">
+          <h2 className="mb-4 font-bold">Summary for {formatDate(draft.date)}</h2>
+          <dl className="space-y-2 text-sm">
+            <Row label="Total sales" value={naira(totals.sales)} />
+            <Row label="Expenses" value={`− ${naira(totals.expenses)}`} />
+            <Row label="POS to account" value={`− ${naira(totals.pos)}`} />
+            <Row label="Cash to bank" value={`− ${naira(totals.cash)}`} />
+            <div className="border-t border-line pt-2">
+              <Row strong label="Balance due" value={naira(totals.balanceDue)} tone={Math.abs(totals.balanceDue) < 1 ? 'good' : totals.balanceDue > 0 ? 'bad' : undefined} />
+            </div>
+          </dl>
+          <Button type="submit" size="lg" full className="mt-5" disabled={submitting}>
+            <Send size={18} aria-hidden /> {submitting ? 'Sending…' : 'Submit End-of-Day log'}
+          </Button>
+        </Card>
+      </aside>
+
+      <div className="fixed inset-x-0 bottom-[calc(var(--app-bottom-nav)+env(safe-area-inset-bottom))] z-30 border-t border-line bg-surface/95 px-4 py-3 backdrop-blur md:bottom-0 md:left-20 lg:hidden spanned:hidden">
+        <div className="mx-auto flex max-w-3xl items-center gap-3">
+          <div className="min-w-0 flex-1 text-xs text-ink-muted">
+            <span className="block">Sales <span className="figure font-semibold text-ink">{naira(totals.sales, { compact: true })}</span></span>
+            <span className="block">Balance due <span className={cx('figure font-semibold', totals.balanceDue > 0 ? 'text-alert-red' : 'text-ink')}>{naira(totals.balanceDue, { compact: true })}</span></span>
           </div>
-        </div>
-        <div className="p-4 sm:p-6 space-y-6">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            <div>
-              <label className="block text-xs font-semibold text-gray-500 uppercase mb-2">POS to Account (₦)</label>
-              <div className="relative">
-                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500 font-bold">₦</span>
-                <input 
-                  type="number" inputMode="decimal" pattern="[0-9]*"
-                  step="0.01"
-                  value={posAmount}
-                  onChange={(e) => setPosAmount(e.target.value)}
-                  className="w-full pl-8 pr-3 py-3 border border-gray-300 rounded-xl font-bold focus:outline-none focus:ring-2 focus:ring-tycoon-red"
-                  placeholder="0.00"
-                />
-              </div>
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-gray-500 uppercase mb-2">Cash to Bank (₦)</label>
-              <div className="relative">
-                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500 font-bold">₦</span>
-                <input 
-                  type="number" inputMode="decimal" pattern="[0-9]*"
-                  step="0.01"
-                  value={cashAmount}
-                  onChange={(e) => setCashAmount(e.target.value)}
-                  className="w-full pl-8 pr-3 py-3 border border-gray-300 rounded-xl font-bold focus:outline-none focus:ring-2 focus:ring-tycoon-red"
-                  placeholder="0.00"
-                />
-              </div>
-            </div>
-          </div>
-          
-          {/* Running Totals Summary */}
-          <div className="mt-6 p-5 bg-gray-50 rounded-xl border border-gray-100 flex flex-col md:flex-row justify-between items-center gap-4">
-            <div className="text-center md:text-left">
-              <span className="text-sm font-semibold text-gray-500 uppercase tracking-wider block">Total Sales</span>
-              <span className="text-xl font-black text-emerald-600">
-                ₦{totalSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              </span>
-            </div>
-            <div className="text-center md:text-left">
-              <span className="text-sm font-semibold text-gray-500 uppercase tracking-wider block">Total Expenses</span>
-              <span className="text-xl font-black text-red-600">
-                ₦{totalExpenses.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              </span>
-            </div>
-          </div>
+          <Button type="submit" size="lg" disabled={submitting} className="shrink-0">
+            <Send size={18} aria-hidden /> {submitting ? 'Sending…' : 'Submit'}
+          </Button>
         </div>
       </div>
+      <div className="h-20 lg:hidden spanned:hidden" aria-hidden />
 
-      {/* Submit Button */}
-      <button 
-        type="submit"
-        disabled={isSubmitting}
-        className="w-full py-4 bg-tycoon-red hover:bg-red-800 text-white font-bold rounded-2xl shadow-lg transition-all transform hover:scale-[1.01] flex items-center justify-center gap-3 disabled:opacity-50 disabled:scale-100"
+      <ConfirmSheet
+        open={confirmDuplicate}
+        onClose={() => setConfirmDuplicate(false)}
+        onConfirm={() => submit(true)}
+        title="Send a second log for this date?"
+        confirmLabel="Send anyway"
+        busy={submitting}
       >
-        <FileText size={24} />
-        {isSubmitting ? 'Submitting...' : 'Submit End of Day Log'}
-      </button>
-
+        A log for {formatDate(draft.date)} was already submitted. If you send this one too, both are kept and the admin is asked to review them.
+        If you picked the wrong date, cancel and change it.
+      </ConfirmSheet>
     </form>
+  );
+}
+
+function Row({ label, value, strong, tone }: { label: string; value: string; strong?: boolean; tone?: 'good' | 'bad' }) {
+  return (
+    <div className="flex items-baseline justify-between gap-3">
+      <dt className={strong ? 'font-semibold text-ink' : 'text-ink-muted'}>{label}</dt>
+      <dd className={cx('figure', strong ? 'text-lg font-bold' : 'font-medium', tone === 'good' && 'text-status-green', tone === 'bad' && 'text-alert-red')}>{value}</dd>
+    </div>
   );
 }

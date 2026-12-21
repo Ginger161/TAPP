@@ -1,117 +1,71 @@
-'use client'
+'use client';
 
-import { useState } from 'react'
-import { CheckCircle2, Bell } from 'lucide-react'
-import { formatDateTimeToDDMMYYYY } from '@/utils/dateFormatter'
-import { markAllAsRead, markNotificationAsRead } from '@/app/actions/notificationActions'
-import { useRouter, usePathname } from 'next/navigation'
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useEffect, useTransition } from 'react';
+import { AlertTriangle, BellOff, CheckCheck, Info, Truck } from 'lucide-react';
+import { markAllAsRead, markNotificationsAsRead, type NotificationItem } from '@/app/actions/notificationActions';
+import { Button, EmptyState, buttonClass, cx } from '@/components/ui/primitives';
+import { formatDateTime, formatRelative } from '@/lib/dates';
 
-export type Notification = {
-  id: string
-  title: string
-  message: string
-  type: string
-  is_read: boolean
-  created_at: string
-}
+const ICONS = { supply: Truck, critical: AlertTriangle, urgent: AlertTriangle, info: Info } as const;
 
-export default function NotificationListClient({ 
-  initialNotifications,
-  page,
-  totalPages
-}: { 
-  initialNotifications: Notification[],
-  page: number,
-  totalPages: number
-}) {
-  const [notifications, setNotifications] = useState(initialNotifications)
-  const [isMarkingAll, setIsMarkingAll] = useState(false)
-  const router = useRouter()
-  const pathname = usePathname()
+export default function NotificationListClient({ notifications, page, totalPages }: { notifications: NotificationItem[]; page: number; totalPages: number }) {
+  const router = useRouter();
+  const [pending, startTransition] = useTransition();
+  const unreadIds = notifications.filter((n) => !n.is_read).map((n) => n.id);
 
-  const handleMarkAsRead = async (id: string) => {
-    const updated = notifications.map(n => n.id === id ? { ...n, is_read: true } : n)
-    setNotifications(updated)
-    await markNotificationAsRead(id, pathname || '/notifications')
-  }
+  // Opening the page counts as reading what is on it.
+  useEffect(() => {
+    if (!unreadIds.length) return;
+    const t = setTimeout(() => {
+      markNotificationsAsRead(unreadIds).then(() => window.dispatchEvent(new Event('tapp:notifications-read')));
+    }, 1500);
+    return () => clearTimeout(t);
+  }, [unreadIds.join(',')]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handleMarkAllAsRead = async () => {
-    setIsMarkingAll(true)
-    const updated = notifications.map(n => ({ ...n, is_read: true }))
-    setNotifications(updated)
-    await markAllAsRead(pathname || '/notifications')
-    setIsMarkingAll(false)
+  if (!notifications.length) {
+    return <EmptyState icon={BellOff} title="No notifications yet">You will see supply updates and stock alerts here.</EmptyState>;
   }
 
   return (
-    <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
-      <div className="p-4 border-b border-gray-200 bg-gray-50 flex justify-between items-center">
-        <span className="text-sm text-gray-500">Showing {notifications.length} notifications</span>
-        <button
-          onClick={handleMarkAllAsRead}
-          disabled={isMarkingAll || !notifications.some(n => !n.is_read)}
-          className="text-sm font-semibold text-tycoon-charcoal hover:text-tycoon-red disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-        >
-          {isMarkingAll ? 'Marking...' : 'Mark All as Read'}
-        </button>
+    <div>
+      <div className="mb-3 flex justify-end">
+        <Button variant="ghost" size="sm" disabled={pending} onClick={() => startTransition(async () => {
+          await markAllAsRead();
+          window.dispatchEvent(new Event('tapp:notifications-read'));
+          router.refresh();
+        })}>
+          <CheckCheck size={16} aria-hidden /> Mark all as read
+        </Button>
       </div>
-
-      <div className="divide-y divide-gray-100">
-        {notifications.length === 0 ? (
-          <div className="p-12 text-center text-gray-500">
-            <Bell className="mx-auto h-12 w-12 opacity-20 mb-3" />
-            <p className="text-lg">No notifications found</p>
-          </div>
-        ) : (
-          notifications.map(notification => (
-            <div key={notification.id} className={`p-5 transition-colors group flex items-start gap-4 ${notification.is_read ? 'bg-white' : 'bg-slate-50'}`}>
-              <div className={`mt-1.5 flex-shrink-0 w-2.5 h-2.5 rounded-full ${notification.type === 'supply' ? 'bg-tycoon-red' : notification.type === 'expense' ? 'bg-orange-500' : 'bg-red-500'} ${notification.is_read ? 'opacity-30' : 'opacity-100'}`} />
-              <div className={`flex-1 min-w-0 ${!notification.is_read ? 'cursor-pointer' : ''}`} onClick={() => { if (!notification.is_read) handleMarkAsRead(notification.id) }}>
-                <p className={`text-base mb-1 ${notification.is_read ? 'text-slate-600' : 'text-gray-900 font-medium'}`}>
-                  {notification.title}
+      <ul className="divide-y divide-line overflow-hidden rounded-2xl border border-line bg-surface">
+        {notifications.map((n) => {
+          const Icon = ICONS[n.type as keyof typeof ICONS] ?? Info;
+          const urgent = n.type === 'critical' || n.type === 'urgent';
+          return (
+            <li key={n.id} className={cx('flex gap-3 p-4', !n.is_read && 'bg-tycoon-red-soft/40')}>
+              <span className={cx('mt-0.5 grid size-9 shrink-0 place-items-center rounded-full', urgent ? 'bg-alert-red-soft text-alert-red' : 'bg-canvas text-ink-soft')}>
+                <Icon size={18} aria-hidden />
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className={cx('text-sm', n.is_read ? 'font-medium text-ink-soft' : 'font-bold text-ink')}>
+                  {!n.is_read && <span className="sr-only">Unread: </span>}{n.title}
                 </p>
-                <p className={`text-sm ${notification.is_read ? 'text-slate-500' : 'text-gray-700'}`}>
-                  {notification.message}
-                </p>
-                <p className="text-xs text-gray-400 mt-2 font-medium">
-                  {formatDateTimeToDDMMYYYY(notification.created_at)}
-                </p>
+                <p className="mt-0.5 text-sm text-ink-soft">{n.message}</p>
+                <time dateTime={n.created_at} title={formatDateTime(n.created_at)} className="mt-1 block text-xs text-ink-muted">{formatRelative(n.created_at)}</time>
               </div>
-              {!notification.is_read && (
-                <button 
-                  onClick={() => handleMarkAsRead(notification.id)}
-                  className="text-gray-400 hover:text-emerald-500 transition-all p-2 rounded-full hover:bg-emerald-50"
-                  title="Mark as read"
-                >
-                  <CheckCircle2 size={20} />
-                </button>
-              )}
-            </div>
-          ))
-        )}
-      </div>
-
+            </li>
+          );
+        })}
+      </ul>
       {totalPages > 1 && (
-        <div className="p-4 border-t border-gray-200 bg-gray-50 flex justify-center gap-2">
-          <button
-            onClick={() => router.push(`/notifications?page=${page - 1}`)}
-            disabled={page <= 1}
-            className="px-4 py-2 border border-gray-300 rounded-lg text-sm font-medium hover:bg-white disabled:opacity-50 transition-colors"
-          >
-            Previous
-          </button>
-          <span className="flex items-center px-4 text-sm font-medium text-gray-600">
-            Page {page} of {totalPages}
-          </span>
-          <button
-            onClick={() => router.push(`/notifications?page=${page + 1}`)}
-            disabled={page >= totalPages}
-            className="px-4 py-2 border border-gray-300 rounded-lg text-sm font-medium hover:bg-white disabled:opacity-50 transition-colors"
-          >
-            Next
-          </button>
-        </div>
+        <nav aria-label="Pages" className="mt-4 flex items-center justify-between gap-2">
+          <Link aria-disabled={page <= 1} href={`?page=${page - 1}`} className={cx(buttonClass('secondary', 'sm'), page <= 1 && 'pointer-events-none opacity-40')}>Newer</Link>
+          <span className="text-sm text-ink-muted">Page {page} of {totalPages}</span>
+          <Link aria-disabled={page >= totalPages} href={`?page=${page + 1}`} className={cx(buttonClass('secondary', 'sm'), page >= totalPages && 'pointer-events-none opacity-40')}>Older</Link>
+        </nav>
       )}
     </div>
-  )
+  );
 }
