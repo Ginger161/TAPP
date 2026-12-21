@@ -1,36 +1,54 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# TAPP: Tycoon Oil & Gas operations
 
-## Getting Started
+Station stock, fuel supplies and End-of-Day reports for Tycoon Oil & Gas. Built with
+Next.js 16, Supabase and Tailwind CSS 4. It works on phones, tablets, desktops and
+foldables, including spanning a hinge.
 
-First, run the development server:
+## Who uses it
+
+| Role | Can |
+|---|---|
+| **Admin** | See every station, send supplies, correct records (with a reason), see analytics and the activity log. The **super admin** also manages accounts. |
+| **Manager** | Run one station: accept or reject deliveries, file the daily End-of-Day log, record transfers out. |
+| **Viewer** | Read-only view of stations and analytics. Can send supplies if given permission. |
+
+## Run it locally
 
 ```bash
+nvm use            # Node 22
+npm ci
+cp .env.example .env.local   # fill in the Supabase values
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Without a database you can still check every screen at `/dev/preview/...` (see `docs/TESTING.md`).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Scripts
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Command | Does |
+|---|---|
+| `npm run dev` | Development server |
+| `npm run check` | Typecheck, lint and unit tests |
+| `npm test` | Unit tests only |
+| `npm run build` / `npm start` | Production build and server |
 
-## Learn More
+## Business rules (decided with the owner)
 
-To learn more about Next.js, take a look at the following resources:
+- Supply cost is entered **per litre**; the form shows the delivery total.
+- Stock status is the **worse** of days left (7-day average sales vs. the urgency settings)
+  and tank fill (under 10% Red, up to 50% Yellow).
+- Cost of goods sold = litres sold × weighted-average cost.
+- A second EOD log for the same date is saved, flagged and sent to admins for review.
+- All dates are Lagos time.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Where things are
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```
+src/lib/            business rules, no framework code (tested)
+src/lib/server/     auth checks and data loading (server only)
+src/app/actions/    server actions; each one checks the caller's role itself
+src/components/     shared screens (stations, station detail, analytics) and UI pieces
+src/app/(role)/     routes for admin, manager and viewer
+supabase/           pending migration; legacy-sql/ is historical and not the live schema
+docs/               architecture spec, database to-do, testing and deployment guides
+```
