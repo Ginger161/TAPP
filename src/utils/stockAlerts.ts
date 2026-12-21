@@ -1,129 +1,70 @@
-import { createAdminClient } from './supabase/admin'
-import { createNotification } from './notifications'
-import { formatDateTimeToDDMMYYYY } from './dateFormatter'
+import 'server-only';
+import { createAdminClient } from '@/utils/supabase/admin';
+import { createNotification } from './notifications';
+import { loadCapacities, loadLedger, loadThresholds, loadWindowSales } from '@/lib/server/data';
+import { assessStock } from '@/lib/stock';
+import { costKey } from '@/lib/finance';
+import { daysLeft, litres } from '@/lib/format';
+import { formatDateTime } from '@/lib/dates';
 
+const COOLDOWN_HOURS = 12;
+
+/**
+ * Re-checks one product at one station and raises a low-stock notification when it
+ * drops to Yellow or Red. Repeats are held back for 12 hours unless it gets worse.
+ * Uses the same assessment as every dashboard (src/lib/stock.ts).
+ */
 export async function evaluateStockAndAlert(stationId: string, productId: string) {
   try {
-    const supabase = createAdminClient()
-
-    // 1. Fetch config, station, and product details
-    const [configRes, stationRes, productRes, ledgerRes] = await Promise.all([
-      supabase.from('urgency_config').select('*').order('created_at', { ascending: false }).limit(1).single(),
-      supabase.from('stations').select('name').eq('id', stationId).single(),
-      supabase.from('products').select('name').eq('id', productId).single(),
-      supabase.from('stock_ledger').select('quantity').eq('station_id', stationId).eq('product_id', productId).single()
+    const db = createAdminClient();
+    const [thresholds, ledger, capacities, sold, { data: station }, { data: product }, { data: state }] = await Promise.all([
+      loadThresholds(db),
+      loadLedger(db, [stationId]),
+      loadCapacities(db, [stationId]),
+      loadWindowSales(db, [stationId]),
+      db.from('stations').select('name').eq('id', stationId).maybeSingle(),
+      db.from('products').select('name').eq('id', productId).maybeSingle(),
+      db.from('alert_state').select('*').eq('station_id', stationId).eq('product_id', productId).maybeSingle(),
     ]);
+    const key = costKey(stationId, productId);
+    const a = assessStock({ stock: ledger.stock.get(key) ?? 0, litresSoldInWindow: sold.get(key) ?? 0, thresholds, capacity: capacities.get(key) });
+    const level = a.critical ? 'Critical' : a.status;
 
-    const thresholds = configRes.data || { green_threshold: 7, yellow_threshold: 3, red_threshold: 1 };
-    const stationName = stationRes.data?.name || 'Unknown Station';
-    const productName = productRes.data?.name || 'Unknown Product';
-    const stock = ledgerRes.data?.quantity || 0;
-
-    // 2. Calculate average daily sales (last 30 days)
-    const thirtyDaysAgo = new Date();
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-    const dateString = thirtyDaysAgo.toISOString().split('T')[0];
-
-    const { data: pastSales } = await supabase
-      .from('sales_transactions')
-      .select('quantity_sold')
-      .eq('station_id', stationId)
-      .eq('product_id', productId)
-      .gte('date', dateString);
-
-    let averageDailySales = 0;
-    if (pastSales && pastSales.length > 0) {
-      const totalVolume = pastSales.reduce((acc, sale) => acc + Number(sale.quantity_sold), 0);
-      averageDailySales = totalVolume / 30;
+    if (level === 'Green') {
+      if (state) await db.from('alert_state').delete().eq('id', state.id);
+      return;
     }
 
-    // 3. Calculate days remaining
-    const daysRemaining = stock <= 0 ? 0 : (averageDailySales > 0 ? stock / averageDailySales : Infinity);
+    const rank = { Yellow: 1, Red: 2, Critical: 3 } as const;
+    const lastLevel = (state?.last_alert_level ?? null) as keyof typeof rank | null;
+    const hoursSince = state ? (Date.now() - new Date(state.last_alert_time).getTime()) / 3_600_000 : Infinity;
+    const escalated = !lastLevel || rank[level] > (rank[lastLevel] ?? 0);
+    if (!escalated && hoursSince < COOLDOWN_HOURS) return;
 
-    // 4. Determine Status
-    let currentStatus: 'Green' | 'Yellow' | 'Red' = 'Green';
-    if (daysRemaining <= thresholds.red_threshold) currentStatus = 'Red';
-    else if (daysRemaining <= thresholds.yellow_threshold) currentStatus = 'Yellow';
+    const stationName = station?.name ?? 'A station';
+    const productName = product?.name ?? 'fuel';
+    const left = `${litres(a.stock)} left (${daysLeft(a.daysRemaining)} at the current rate)`;
+    const message =
+      a.stock <= 0
+        ? `${stationName} has no ${productName} left according to the records (${litres(a.stock)}). Send a supply now. Checked ${formatDateTime(new Date())}.`
+        : level === 'Critical'
+          ? `${stationName} is about to run out of ${productName}: ${left}. Send a supply today.`
+          : level === 'Red'
+            ? `${stationName} is low on ${productName}: ${left}, tank ${Math.round(a.fill * 100)}% full. Plan a supply.`
+            : `${stationName} is getting low on ${productName}: ${left}.`;
 
-    // 5. Check alert_state
-    const { data: alertState } = await supabase
-      .from('alert_state')
-      .select('*')
-      .eq('station_id', stationId)
-      .eq('product_id', productId)
-      .single();
+    await createNotification({
+      title: level === 'Yellow' ? `Low stock: ${productName}` : `Urgent: ${productName} at ${stationName}`,
+      message,
+      type: level === 'Yellow' ? 'urgent' : 'critical',
+      station_id: stationId,
+      product_id: productId,
+    });
 
-    // 6. Reset state if back to Green
-    if (currentStatus === 'Green') {
-      if (alertState) {
-        await supabase.from('alert_state').delete().eq('id', alertState.id);
-      }
-      return; // No alert needed
-    }
-
-    // 7. Check if we should fire an alert
-    let shouldAlert = false;
-    
-    if (!alertState) {
-      // First time dropping into Yellow or Red
-      shouldAlert = true;
-    } else {
-      const lastAlertTime = new Date(alertState.last_alert_time).getTime();
-      const now = new Date().getTime();
-      const hoursSinceLastAlert = (now - lastAlertTime) / (1000 * 60 * 60);
-
-      if (alertState.last_alert_level === 'Yellow' && currentStatus === 'Red') {
-        // Escalation Override
-        shouldAlert = true;
-      } else if (hoursSinceLastAlert >= 12) {
-        // Cooldown expired
-        shouldAlert = true;
-      }
-    }
-
-    if (!shouldAlert) return;
-
-    // 8. Dispatch In-App Notification
-    const timeStr = formatDateTimeToDDMMYYYY(new Date());
-    let messageText = '';
-    let alertTitle = '';
-
-    if (currentStatus === 'Yellow') {
-      const daysFmt = daysRemaining === Infinity ? '∞' : daysRemaining.toFixed(1);
-      alertTitle = 'Low Stock Alert';
-      messageText = `🟡 Heads up — ${stationName} is running low on ${productName}. Stock is down to ${stock.toLocaleString()} Liters and we're projected to run completely dry in about ${daysFmt} days (around ${timeStr}). Might want to queue up a supply run soon so we don't stall out.`;
-    } else {
-      alertTitle = 'Critical Stock Alert';
-      messageText = `🚨 URGENT: ${stationName} just hit critical on ${productName}! We are officially out or tracking negative at ${stock.toLocaleString()} Liters. Pumps are dry as of ${timeStr}. We need an emergency dispatch right now to avoid losing revenue.`;
-    }
-
-    try {
-      await createNotification({
-        title: alertTitle,
-        message: messageText,
-        type: currentStatus === 'Yellow' ? 'urgent' : 'critical',
-        station_id: stationId,
-        product_id: productId
-      });
-    } catch (err) {
-      console.error("Failed to create in-app notification", err);
-    }
-
-    // 9. Update alert_state table
-    if (alertState) {
-      await supabase.from('alert_state').update({
-        last_alert_level: currentStatus,
-        last_alert_time: new Date().toISOString()
-      }).eq('id', alertState.id);
-    } else {
-      await supabase.from('alert_state').insert({
-        station_id: stationId,
-        product_id: productId,
-        last_alert_level: currentStatus
-      });
-    }
-
-  } catch (error) {
-    console.error("Error evaluating stock and alert:", error);
+    const row = { last_alert_level: level, last_alert_time: new Date().toISOString() };
+    if (state) await db.from('alert_state').update(row).eq('id', state.id);
+    else await db.from('alert_state').insert({ station_id: stationId, product_id: productId, ...row });
+  } catch (err) {
+    console.error('[stockAlerts] failed', err);
   }
 }

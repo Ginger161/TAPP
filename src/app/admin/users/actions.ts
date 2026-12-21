@@ -1,266 +1,176 @@
-'use server'
+'use server';
 
-import { revalidatePath } from 'next/cache'
-import { createAdminClient } from '@/utils/supabase/admin'
-import { createClient } from '@/utils/supabase/server'
+import { revalidatePath } from 'next/cache';
+import { z } from 'zod';
+import { createAdminClient } from '@/utils/supabase/admin';
+import { ROLES, requireSuperAdmin } from '@/lib/server/auth';
+import { dbError, ok, parseInput, toActionError, UserFacingError, type ActionResult } from '@/lib/server/action';
+import { audit } from '@/lib/server/audit';
+import { MIN_PASSWORD_LENGTH } from '@/lib/users';
 
-export async function createUser(formData: FormData) {
-  const supabase = await createClient()
-  const { data: { user: currentUser } } = await supabase.auth.getUser()
-  
-  if (!currentUser) return { success: false, error: 'Unauthorized' }
+const id = z.string().min(1).max(64);
+const role = z.enum(ROLES);
 
-  // Check if current user is admin and super_admin
-  const { data: roleData } = await supabase
-    .from('users')
-    .select('role, is_super_admin')
-    .eq('id', currentUser.id)
-    .single()
-    
-  if (roleData?.role !== 'admin' || !roleData?.is_super_admin) return { success: false, error: 'Unauthorized' }
 
-  const adminAuthClient = createAdminClient()
-
-  const email = formData.get('email') as string
-  const password = formData.get('password') as string
-  const role = formData.get('role') as string
-  const canSupply = formData.get('canSupply') === 'on'
-  const stationId = formData.get('stationId') as string
-
-  // 1. Create user in auth.users
-  const { data: authUser, error: authError } = await adminAuthClient.auth.admin.createUser({
-    email,
-    password,
-    email_confirm: true
+const createSchema = z
+  .object({
+    email: z.email('Enter a valid email address.').trim().toLowerCase().max(200),
+    password: z.string().min(MIN_PASSWORD_LENGTH, `Use at least ${MIN_PASSWORD_LENGTH} characters.`).max(200),
+    role,
+    stationId: z.string().max(64).optional().default(''),
+    canSupply: z.boolean().optional().default(false),
   })
+  .refine((d) => d.role !== 'manager' || d.stationId, { path: ['stationId'], message: 'Pick the station this manager runs.' });
 
-  if (authError) return { success: false, error: authError.message }
-  if (!authUser.user) return { success: false, error: 'Failed to create user' }
+export async function createUser(input: z.input<typeof createSchema>): Promise<ActionResult> {
+  try {
+    const session = await requireSuperAdmin();
+    const data = parseInput(createSchema, input);
+    const admin = createAdminClient();
 
-  // 2. Insert into public.users (role and permissions)
-  const { error: userError } = await adminAuthClient
-    .from('users')
-    .insert({
-      id: authUser.user.id,
-      role: role,
-      can_supply: role === 'viewer' ? canSupply : false
-    })
-
-  if (userError) {
-    // Rollback auth user
-    await adminAuthClient.auth.admin.deleteUser(authUser.user.id)
-    return { success: false, error: userError.message }
-  }
-
-  // 3. Assign station if manager
-  if (role === 'manager' && stationId) {
-    const { error: assignmentError } = await adminAuthClient
-      .from('station_assignments')
-      .insert({
-        user_id: authUser.user.id,
-        station_id: stationId
-      })
-
-    if (assignmentError) {
-      console.error('Failed to assign station:', assignmentError)
-      // We don't rollback here, but ideally we should handle it gracefully
+    const { data: created, error: authError } = await admin.auth.admin.createUser({
+      email: data.email,
+      password: data.password,
+      email_confirm: true,
+    });
+    if (authError || !created.user) {
+      if (authError?.message?.toLowerCase().includes('already')) throw new UserFacingError('An account with that email already exists.');
+      throw dbError(authError, 'createUser:auth');
     }
-  }
+    const userId = created.user.id;
 
-  revalidatePath('/admin/users')
-  return { success: true }
-}
-
-export async function assignManagerToStation(stationId: string, managerId: string | null) {
-  const supabase = await createClient()
-  const { data: { user: currentUser } } = await supabase.auth.getUser()
-  
-  if (!currentUser) return { success: false, error: 'Unauthorized' }
-
-  // Check if current user is admin and super_admin
-  const { data: roleData } = await supabase
-    .from('users')
-    .select('role, is_super_admin')
-    .eq('id', currentUser.id)
-    .single()
-    
-  if (roleData?.role !== 'admin' || !roleData?.is_super_admin) return { success: false, error: 'Unauthorized' }
-
-  const adminAuthClient = createAdminClient()
-
-  // 1. Delete existing assignments for this station
-  const { error: deleteError } = await adminAuthClient
-    .from('station_assignments')
-    .delete()
-    .eq('station_id', stationId)
-
-  if (deleteError) {
-    console.error('Error deleting assignment:', deleteError)
-    return { success: false, error: deleteError.message }
-  }
-
-  // 2. Insert new assignment if managerId is provided
-  if (managerId) {
-    // Delete any existing assignments for this manager (managers can only manage one station)
-    await adminAuthClient
-      .from('station_assignments')
-      .delete()
-      .eq('user_id', managerId)
-
-    const { error: insertError } = await adminAuthClient
-      .from('station_assignments')
-      .insert({
-        station_id: stationId,
-        user_id: managerId
-      })
-
-    if (insertError) {
-      console.error('Error inserting assignment:', insertError)
-      return { success: false, error: insertError.message }
+    const { error: profileError } = await admin.from('users').insert({
+      id: userId,
+      role: data.role,
+      can_supply: data.role === 'viewer' ? data.canSupply : false,
+    });
+    if (profileError) {
+      await admin.auth.admin.deleteUser(userId);
+      throw dbError(profileError, 'createUser:profile');
     }
-  }
 
-  revalidatePath('/admin/users')
-  return { success: true }
-}
-
-export async function reassignManagerWithAuth(
-  stationId: string | null,
-  managerId: string,
-  adminPassword: string,
-  actionDescription: string
-) {
-  const supabase = await createClient()
-  
-  // 1. Get current admin
-  const { data: { user: currentUser } } = await supabase.auth.getUser()
-  if (!currentUser) return { success: false, error: 'Unauthorized' }
-
-  // 2. Verify admin role and super admin
-  const { data: roleData } = await supabase
-    .from('users')
-    .select('role, is_super_admin')
-    .eq('id', currentUser.id)
-    .single()
-    
-  if (roleData?.role !== 'admin' || !roleData?.is_super_admin) return { success: false, error: 'Unauthorized' }
-
-  // 3. Authenticate to confirm action using current admin's email and provided password
-  const { error: authError } = await supabase.auth.signInWithPassword({
-    email: currentUser.email!,
-    password: adminPassword,
-  })
-
-  if (authError) {
-    return { success: false, error: 'Invalid password. Assignment cancelled.' }
-  }
-
-  const adminAuthClient = createAdminClient()
-
-  // 4. Update the assignment
-  
-  // Delete any existing assignments for this manager
-  await adminAuthClient
-    .from('station_assignments')
-    .delete()
-    .eq('user_id', managerId)
-
-  let assignedStationId = stationId;
-
-  if (stationId) {
-    // We NO LONGER delete existing assignments for this station, allowing multiple managers
-      
-    // Insert new assignment
-    const { error: insertError } = await adminAuthClient
-      .from('station_assignments')
-      .insert({
-        station_id: stationId,
-        user_id: managerId
-      })
-      
-    if (insertError) {
-      console.error('Error inserting assignment:', insertError)
-      return { success: false, error: insertError.message }
+    if (data.role === 'manager') {
+      const { error } = await admin.from('station_assignments').insert({ user_id: userId, station_id: data.stationId });
+      if (error) {
+        await admin.from('users').delete().eq('id', userId);
+        await admin.auth.admin.deleteUser(userId);
+        throw dbError(error, 'createUser:assignment');
+      }
     }
+
+    await audit(admin, {
+      userId: session.userId, table: 'users', recordId: userId,
+      action: `Created ${data.role} account ${data.email}`, details: { role: data.role, stationId: data.stationId || null, canSupply: data.canSupply },
+    });
+    revalidatePath('/admin/users');
+    return ok();
+  } catch (err) {
+    return toActionError(err);
   }
-
-  // 5. Log the action in audit_log
-  const { error: auditError } = await adminAuthClient
-    .from('audit_log')
-    .insert({
-      table_name: 'station_assignments',
-      record_id: managerId, // Using managerId as record reference
-      action: actionDescription,
-      user_id: currentUser.id,
-      details: { stationId, managerId }
-    })
-
-  if (auditError) {
-    console.error('Audit log error:', auditError)
-    // We still return success since the assignment worked, but log the error
-  }
-
-  revalidatePath('/admin/users')
-  return { success: true }
 }
 
-export async function updateUserRole(userId: string, newRole: string) {
-  const supabase = await createClient()
-  const { data: { user: currentUser } } = await supabase.auth.getUser()
-  if (!currentUser) return { success: false, error: 'Unauthorized' }
+const reassignSchema = z.object({
+  managerId: id,
+  stationId: z.string().max(64).nullable(),
+  adminPassword: z.string().min(1, 'Enter your password to confirm.'),
+});
 
-  const { data: roleData } = await supabase
-    .from('users')
-    .select('role, is_super_admin')
-    .eq('id', currentUser.id)
-    .single()
-    
-  if (roleData?.role !== 'admin' || !roleData?.is_super_admin) return { success: false, error: 'Unauthorized' }
+/** Moves a manager to another station (or unassigns them). Needs the admin's password as confirmation. */
+export async function reassignManager(input: z.input<typeof reassignSchema>): Promise<ActionResult> {
+  try {
+    const session = await requireSuperAdmin();
+    const data = parseInput(reassignSchema, input);
 
-  const adminAuthClient = createAdminClient()
-  const { error } = await adminAuthClient
-    .from('users')
-    .update({ role: newRole })
-    .eq('id', userId)
+    // Confirm the password without touching the admin's own session cookies.
+    const { createClient: createPlainClient } = await import('@supabase/supabase-js');
+    const verifier = createPlainClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    const { error: pwError } = await verifier.auth.signInWithPassword({ email: session.email, password: data.adminPassword });
+    if (pwError) throw new UserFacingError('That password is not correct. Nothing was changed.');
 
-  if (error) return { success: false, error: error.message }
-  
-  // If role is no longer manager, remove assignments
-  if (newRole !== 'manager') {
-    await adminAuthClient.from('station_assignments').delete().eq('user_id', userId)
+    const admin = createAdminClient();
+    const { data: target } = await admin.from('users').select('id, role').eq('id', data.managerId).maybeSingle();
+    if (!target || target.role !== 'manager') throw new UserFacingError('Only manager accounts can be assigned to a station.');
+
+    let stationName = 'no station';
+    if (data.stationId) {
+      const { data: station } = await admin.from('stations').select('name').eq('id', data.stationId).maybeSingle();
+      if (!station) throw new UserFacingError('That station no longer exists.');
+      stationName = station.name;
+    }
+
+    const { error: delError } = await admin.from('station_assignments').delete().eq('user_id', data.managerId);
+    if (delError) throw dbError(delError, 'reassign:delete');
+    if (data.stationId) {
+      const { error } = await admin.from('station_assignments').insert({ station_id: data.stationId, user_id: data.managerId });
+      if (error) throw dbError(error, 'reassign:insert');
+    }
+
+    const { data: authUser } = await admin.auth.admin.getUserById(data.managerId);
+    await audit(admin, {
+      userId: session.userId, table: 'station_assignments', recordId: data.managerId,
+      action: `Assigned manager ${authUser?.user?.email ?? data.managerId} to ${stationName}`,
+      details: { stationId: data.stationId, managerId: data.managerId },
+    });
+    revalidatePath('/admin/users');
+    revalidatePath('/admin/dashboard');
+    return ok();
+  } catch (err) {
+    return toActionError(err);
   }
-
-  // If role is no longer viewer, remove can_supply
-  if (newRole !== 'viewer') {
-    await adminAuthClient.from('users').update({ can_supply: false }).eq('id', userId)
-  }
-
-  revalidatePath('/admin/users')
-  return { success: true }
 }
 
-export async function toggleViewerSupplyPermission(userId: string, canSupply: boolean) {
-  const supabase = await createClient()
-  const { data: { user: currentUser } } = await supabase.auth.getUser()
-  if (!currentUser) return { success: false, error: 'Unauthorized' }
+const roleSchema = z.object({ userId: id, role });
 
-  const { data: roleData } = await supabase
-    .from('users')
-    .select('role, is_super_admin')
-    .eq('id', currentUser.id)
-    .single()
-    
-  if (roleData?.role !== 'admin' || !roleData?.is_super_admin) return { success: false, error: 'Unauthorized' }
+export async function updateUserRole(input: z.input<typeof roleSchema>): Promise<ActionResult> {
+  try {
+    const session = await requireSuperAdmin();
+    const data = parseInput(roleSchema, input);
+    if (data.userId === session.userId) throw new UserFacingError('You cannot change your own role. Ask another super admin.');
 
-  const adminAuthClient = createAdminClient()
-  const { error } = await adminAuthClient
-    .from('users')
-    .update({ can_supply: canSupply })
-    .eq('id', userId)
+    const admin = createAdminClient();
+    const { data: before } = await admin.from('users').select('role').eq('id', data.userId).maybeSingle();
+    if (!before) throw new UserFacingError('That account could not be found.');
+    if (before.role === data.role) return ok();
 
-  if (error) return { success: false, error: error.message }
+    const { error } = await admin
+      .from('users')
+      .update({ role: data.role, ...(data.role !== 'viewer' ? { can_supply: false } : {}) })
+      .eq('id', data.userId);
+    if (error) throw dbError(error, 'updateUserRole');
+    if (data.role !== 'manager') await admin.from('station_assignments').delete().eq('user_id', data.userId);
 
-  revalidatePath('/admin/users')
-  return { success: true }
+    await audit(admin, {
+      userId: session.userId, table: 'users', recordId: data.userId,
+      action: `Changed role from ${before.role} to ${data.role}`, details: { from: before.role, to: data.role },
+    });
+    revalidatePath('/admin/users');
+    return ok();
+  } catch (err) {
+    return toActionError(err);
+  }
 }
 
+const supplySchema = z.object({ userId: id, canSupply: z.boolean() });
+
+export async function toggleViewerSupplyPermission(input: z.input<typeof supplySchema>): Promise<ActionResult> {
+  try {
+    const session = await requireSuperAdmin();
+    const data = parseInput(supplySchema, input);
+    const admin = createAdminClient();
+    const { data: target } = await admin.from('users').select('role').eq('id', data.userId).maybeSingle();
+    if (target?.role !== 'viewer') throw new UserFacingError('Only viewer accounts can be given the supply permission.');
+
+    const { error } = await admin.from('users').update({ can_supply: data.canSupply }).eq('id', data.userId);
+    if (error) throw dbError(error, 'toggleViewerSupplyPermission');
+    await audit(admin, {
+      userId: session.userId, table: 'users', recordId: data.userId,
+      action: `${data.canSupply ? 'Granted' : 'Removed'} the supply permission`, details: { canSupply: data.canSupply },
+    });
+    revalidatePath('/admin/users');
+    return ok();
+  } catch (err) {
+    return toActionError(err);
+  }
+}

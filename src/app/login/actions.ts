@@ -1,58 +1,46 @@
-'use server'
+'use server';
 
-import { revalidatePath } from 'next/cache'
-import { redirect } from 'next/navigation'
-import { createClient } from '@/utils/supabase/server'
+import { revalidatePath } from 'next/cache';
+import { redirect } from 'next/navigation';
+import { z } from 'zod';
+import { createClient } from '@/utils/supabase/server';
+import { homeFor, isRole } from '@/lib/server/auth';
 
-export async function login(formData: FormData) {
-  const supabase = await createClient()
+export type LoginState = { error?: string; email?: string };
 
-  const data = {
-    email: formData.get('email') as string,
-    password: formData.get('password') as string,
+const schema = z.object({
+  email: z.email().trim().toLowerCase().max(200),
+  password: z.string().min(1).max(200),
+});
+
+/** Signs in and sends the person to their role's home. Errors stay generic so they don't reveal which emails exist. */
+export async function login(_prev: LoginState, formData: FormData): Promise<LoginState> {
+  const email = String(formData.get('email') ?? '');
+  const parsed = schema.safeParse({ email, password: formData.get('password') });
+  if (!parsed.success) return { error: 'Enter your email and password.', email };
+
+  const supabase = await createClient();
+  const { data, error } = await supabase.auth.signInWithPassword(parsed.data);
+  if (error || !data.user) {
+    const msg = error?.message.toLowerCase() ?? '';
+    if (msg.includes('fetch') || msg.includes('network')) return { error: 'Cannot reach TAPP right now. Check your connection and try again.', email };
+    if (error?.status === 429) return { error: 'Too many attempts. Wait a minute and try again.', email };
+    return { error: 'That email and password do not match an account.', email };
   }
 
-  const { error } = await supabase.auth.signInWithPassword(data)
-
-  if (error) {
-    let errorMessage = 'Invalid email or password.'
-    if (error.message.toLowerCase().includes('invalid login credentials')) {
-      errorMessage = 'The password you entered is incorrect or this account doesn\'t exist. Please try again.'
-    } else if (error.message.toLowerCase().includes('user not found')) {
-      errorMessage = 'We couldn\'t find an account with that email address.'
-    } else {
-      errorMessage = error.message
-    }
-    return redirect(`/login?error=${encodeURIComponent(errorMessage)}`)
+  const { data: profile } = await supabase.from('users').select('role').eq('id', data.user.id).maybeSingle();
+  if (!isRole(profile?.role)) {
+    await supabase.auth.signOut();
+    return { error: 'Your account has no role yet. Ask the TAPP admin to finish setting it up.', email };
   }
 
-  const { data: { user } } = await supabase.auth.getUser()
-
-  if (user) {
-    const { data: userRecord } = await supabase
-      .from('users')
-      .select('role')
-      .eq('id', user.id)
-      .single()
-
-    revalidatePath('/', 'layout')
-
-    if (userRecord?.role === 'manager') {
-      redirect('/manager/dashboard')
-    } else if (userRecord?.role === 'viewer') {
-      redirect('/viewer/dashboard')
-    } else {
-      redirect('/admin/dashboard')
-    }
-  } else {
-    revalidatePath('/', 'layout')
-    redirect('/dashboard') // Fallback
-  }
+  revalidatePath('/', 'layout');
+  redirect(homeFor(profile.role));
 }
 
 export async function logout() {
-  const supabase = await createClient()
-  await supabase.auth.signOut()
-  revalidatePath('/', 'layout')
-  redirect('/login')
+  const supabase = await createClient();
+  await supabase.auth.signOut();
+  revalidatePath('/', 'layout');
+  redirect('/login');
 }
